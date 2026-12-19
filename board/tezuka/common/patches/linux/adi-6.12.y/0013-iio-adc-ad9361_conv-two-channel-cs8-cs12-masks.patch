@@ -1,0 +1,25 @@
+From: Dmytro-K <Dmytro-K@users.noreply.github.com>
+Subject: [PATCH] iio: adc: ad9361_conv: allow I only and Q only of two channels
+
+The packer in the PL takes the sample format of a channel from its scan
+elements: I and Q is CS16, I alone is CS8, Q alone is CS12. Two channels
+of CS8 or CS12 thus need the scan masks 0x05 and 0x0A. The list of a 2R2T
+AD9361 did not have them, and a hardware buffer needs an exact match, so
+enabling the buffer failed with -EINVAL.
+---
+ drivers/iio/adc/ad9361_conv.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+--- a/drivers/iio/adc/ad9361_conv.c
++++ b/drivers/iio/adc/ad9361_conv.c
+@@ -229,7 +229,9 @@
+ };
+ 
+ static const unsigned long ad9361_available_scan_masks[] = {
+-	0x01, 0x02, 0x04, 0x08, 0x03, 0x0C, 0x0F,
++	0x01, 0x02, 0x04, 0x08, 0x03, 0x0C,
++	0x05, 0x0A, /* I or Q of both channels: CS8 and CS12 packed in the PL */
++	0x0F,
+ 	0x00,
+ };
+ 
