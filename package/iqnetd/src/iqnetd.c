@@ -1826,7 +1826,7 @@ static int listen_socket(unsigned int port)
 
 static void tune_client(int fd)
 {
-    int one = 1, idle = 5, intvl = 2, cnt = 3;
+    int one = 1, idle = 5, intvl = 1, cnt = 6;
     unsigned int user_timeout = 11000; /* ms */
 
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
@@ -1834,6 +1834,8 @@ static void tune_client(int fd)
      * A crashed/unplugged host must stop the stream within ~11 s:
      * keepalive covers an idle connection, TCP_USER_TIMEOUT covers one
      * with unacknowledged data (keepalive is suspended then).
+     * Many probes, because a TX client is silent on this connection for the
+     * whole stream, and the network may be losing a fifth of the frames.
      */
     setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
     setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
