@@ -8,6 +8,9 @@ config BR2_PACKAGE_IQNET_KMOD
 	  directly by the GEM; blocks are returned to the DMA queue
 	  when transmission completes.
 
+	  Also controls the PL streamer (RX and TX over UDP without the
+	  CPU) if the loaded bitstream has one.
+
 	  Requires the tezuka kernel patches providing
 	  iio_buffer_get_from_file(), iio_buffer_claim_blocks(),
 	  iio_buffer_release_blocks() and SKBFL_COHERENT_FRAGS.

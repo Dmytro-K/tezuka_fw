@@ -105,8 +105,10 @@
  *   SKBFL_COHERENT_FRAGS                 include/linux/skbuff.h
  *
  * The PL streamer path (IQNET_IOC_PL_START) lives in iqnet_pl.c. This file
- * owns the "one stream per board" decision for both paths: a stream of
- * either path (or a kernel-path zombie) makes the other START -EBUSY.
+ * owns the "one RX stream per board" decision for both paths: a stream of
+ * either path (or a kernel-path zombie) makes the other START -EBUSY. The TX
+ * session of the streamer (IQNET_IOC_PL_TX_*) is independent of all that and
+ * does not take iqnet.lock.
  */
 
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
@@ -1642,6 +1644,40 @@ static long iqnet_ioctl_stats2(void __user *argp)
 	return copy_to_user(argp, &st2, sizeof(st2)) ? -EFAULT : 0;
 }
 
+static long iqnet_ioctl_pl_tx_start(struct file *filp, void __user *argp)
+{
+	struct iqnet_pl_tx_start req;
+
+	if (!capable(CAP_NET_ADMIN))
+		return -EPERM;
+
+	if (copy_from_user(&req, argp, sizeof(req)))
+		return -EFAULT;
+
+	return iqnet_pl_tx_start(&req, filp);
+}
+
+static long iqnet_ioctl_pl_tx_stats(void __user *argp)
+{
+	struct iqnet_pl_tx_stats st;
+	int ret;
+
+	ret = iqnet_pl_tx_read_stats(&st);
+	if (ret)
+		return ret;
+
+	return copy_to_user(argp, &st, sizeof(st)) ? -EFAULT : 0;
+}
+
+static long iqnet_ioctl_pl_caps(void __user *argp)
+{
+	struct iqnet_pl_caps caps;
+
+	iqnet_pl_read_caps(&caps);
+
+	return copy_to_user(argp, &caps, sizeof(caps)) ? -EFAULT : 0;
+}
+
 static long iqnet_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 {
 	void __user *argp = (void __user *)arg;
@@ -1657,6 +1693,14 @@ static long iqnet_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 		return iqnet_ioctl_pl_start(filp, argp);
 	case IQNET_IOC_STATS2:
 		return iqnet_ioctl_stats2(argp);
+	case IQNET_IOC_PL_TX_START:
+		return iqnet_ioctl_pl_tx_start(filp, argp);
+	case IQNET_IOC_PL_TX_STOP:
+		return iqnet_pl_tx_stop(NULL);
+	case IQNET_IOC_PL_TX_STATS:
+		return iqnet_ioctl_pl_tx_stats(argp);
+	case IQNET_IOC_PL_CAPS:
+		return iqnet_ioctl_pl_caps(argp);
 	default:
 		return -ENOTTY;
 	}
@@ -1664,13 +1708,16 @@ static long iqnet_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 
 static int iqnet_release(struct inode *inode, struct file *filp)
 {
+	/* TX first: a draining kernel-path stream may hold us up below */
+	iqnet_pl_tx_stop(filp);
+
 	mutex_lock(&iqnet.lock);
 	if (iqnet.stream && iqnet.stream->owner == filp) {
 		/* a killed owner detaches at once; the zombie drains async */
 		iqnet_stream_stop(iqnet.stream);
 		iqnet.stream = NULL;
 	}
-	/* iqnetd died with a PL stream armed: disarm it */
+	/* iqnetd died with a PL RX stream armed: disarm it */
 	iqnet_pl_stop(filp);
 	mutex_unlock(&iqnet.lock);
 	return 0;
