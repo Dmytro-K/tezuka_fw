@@ -55,7 +55,8 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$INPUT" = "all" ]; then
-            INCLUDE=$(jq -c . boards.json)
+            # "ci": false marks boards whose bitstream is built outside this repository
+            INCLUDE=$(jq -c 'map(select(.ci != false))' boards.json)
           else
             # Reject unknown names up front; GitHub's own "matrix must define
             # at least one vector" only surfaces at job-expansion time and

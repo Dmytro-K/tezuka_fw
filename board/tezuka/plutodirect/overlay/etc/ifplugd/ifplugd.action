@@ -1,0 +1,30 @@
+#!/bin/sh
+#
+# Runs the DHCP client of eth0 while there is a link. Replaces the script of
+# overlay_tezuka, which also flushes a static address when the cable is pulled
+# and never sets it again: the board stayed unreachable until a reboot.
+IFACE=$1
+PIDFILE=/var/run/udhcpc.$IFACE.pid
+
+# static or AP: the address belongs to S40network and survives a link loss
+ipaddr_eth=$(fw_printenv -n ipaddr_eth 2>/dev/null)
+case "$ipaddr_eth" in
+	"" | dhcp)
+		;;
+	*)
+		exit 0
+esac
+
+case "$2" in
+	up)
+		# ifup may already run a client with this pidfile
+		[ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null && exit 0
+		# -b: keep retrying in background and renew the lease
+		/sbin/udhcpc -i "$IFACE" -b -R -S -p "$PIDFILE" -x hostname:"$(hostname)"
+		;;
+	down)
+		[ -f "$PIDFILE" ] && kill "$(cat "$PIDFILE")" 2>/dev/null
+		/sbin/ip addr flush dev "$IFACE"
+		;;
+esac
+exit 0

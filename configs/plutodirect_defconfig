@@ -1,0 +1,108 @@
+# PlutoSky R2 as a pure transceiver with the pluto-direct bitstream
+# (plutosdr-learn/pluto-direct): kernel, iiod, iqnetd and network access, SD
+# boot only. No Maia, DATV, MQTT or web UI. The hardware is the same as
+# plutoskyr2, whose files are used in place.
+BR2_arm=y
+BR2_cortex_a9=y
+BR2_ARM_ENABLE_NEON=y
+BR2_ARM_ENABLE_VFP=y
+BR2_TOOLCHAIN_EXTERNAL=y
+BR2_TOOLCHAIN_EXTERNAL_BOOTLIN=y
+BR2_TOOLCHAIN_EXTERNAL_BOOTLIN_ARMV7_EABIHF_GLIBC_BLEEDING_EDGE=y
+BR2_OPTIMIZE_3=y
+BR2_TIME_BITS_64=y
+BR2_ARM_FPU_NEON=y
+BR2_GLOBAL_PATCH_DIR="${BR2_EXTERNAL_PLUTOSDR_PATH}/board/tezuka/common/patches"
+
+# System
+BR2_TARGET_GENERIC_HOSTNAME="PlutoDirect"
+BR2_TARGET_GENERIC_ISSUE="Welcome to Tezuka (pluto-direct)"
+BR2_ROOTFS_DEVICE_CREATION_DYNAMIC_MDEV=y
+BR2_TARGET_GENERIC_ROOT_PASSWD="analog"
+BR2_TARGET_GENERIC_GETTY_PORT="ttyPS0"
+BR2_ROOTFS_OVERLAY="${BR2_EXTERNAL_PLUTOSDR_PATH}/board/tezuka/common/overlay_base ${BR2_EXTERNAL_PLUTOSDR_PATH}/board/tezuka/plutoskyr2/overlay ${BR2_EXTERNAL_PLUTOSDR_PATH}/board/tezuka/plutodirect/overlay"
+BR2_ROOTFS_POST_BUILD_SCRIPT="${BR2_EXTERNAL_PLUTOSDR_PATH}/board/tezuka/plutodirect/post-build.sh"
+BR2_ROOTFS_POST_IMAGE_SCRIPT="${BR2_EXTERNAL_PLUTOSDR_PATH}/board/tezuka/plutodirect/post-image-bitstream.sh ${BR2_EXTERNAL_PLUTOSDR_PATH}/board/tezuka/common/prepost-image.sh ${BR2_EXTERNAL_PLUTOSDR_PATH}/board/tezuka/common/postimage-sd.sh ${BR2_EXTERNAL_PLUTOSDR_PATH}/board/tezuka/common/postimage-zip.sh"
+BR2_ROOTFS_POST_IMAGE_SCRIPT_ARGS="${BR2_EXTERNAL_PLUTOSDR_PATH}/board/tezuka/plutodirect pluto-direct.dtb 0x1E00000"
+BR2_TARGET_ROOTFS_CPIO=y
+BR2_TARGET_ROOTFS_CPIO_XZ=y
+# BR2_TARGET_ROOTFS_TAR is not set
+
+# Kernel: same tree, patches and base configuration as plutoskyr2. The second
+# DTS directory is merged over the first, pluto-direct.dts includes its files.
+BR2_LINUX_KERNEL=y
+BR2_LINUX_KERNEL_CUSTOM_TARBALL=y
+BR2_LINUX_KERNEL_CUSTOM_TARBALL_LOCATION="https://github.com/analogdevicesinc/linux/archive/bf1d49f17fa9e15bc40be2615ef67cdf023f660a.tar.gz"
+BR2_LINUX_KERNEL_PATCH="${BR2_EXTERNAL_PLUTOSDR_PATH}/board/tezuka/common/patches/linux/adi-6.12.y"
+BR2_LINUX_KERNEL_USE_CUSTOM_CONFIG=y
+BR2_LINUX_KERNEL_CUSTOM_CONFIG_FILE="$(BR2_EXTERNAL_PLUTOSDR_PATH)/board/tezuka/common/kernel/zynq_pluto_linux_defconfig"
+BR2_LINUX_KERNEL_CONFIG_FRAGMENT_FILES="$(BR2_EXTERNAL_PLUTOSDR_PATH)/board/tezuka/plutoskyr2/kernel/fragment/frag1.config $(BR2_EXTERNAL_PLUTOSDR_PATH)/board/tezuka/plutodirect/kernel/pluto-direct.config"
+BR2_LINUX_KERNEL_DTS_SUPPORT=y
+BR2_LINUX_KERNEL_DTB_OVERLAY_SUPPORT=y
+BR2_LINUX_KERNEL_CUSTOM_DTS_DIR="$(BR2_EXTERNAL_PLUTOSDR_PATH)/board/tezuka/plutoskyr2/kernel-dts $(BR2_EXTERNAL_PLUTOSDR_PATH)/board/tezuka/plutodirect/kernel-dts"
+
+# U-Boot: the same binary as on plutoskyr2
+BR2_TARGET_UBOOT=y
+BR2_TARGET_UBOOT_BUILD_SYSTEM_KCONFIG=y
+BR2_TARGET_UBOOT_CUSTOM_TARBALL=y
+BR2_TARGET_UBOOT_CUSTOM_TARBALL_LOCATION="https://github.com/Xilinx/u-boot-xlnx/archive/a09d2660433d3d1ade6a14a82b21a13c2bbb3821.tar.gz"
+BR2_TARGET_UBOOT_USE_CUSTOM_CONFIG=y
+BR2_TARGET_UBOOT_CUSTOM_CONFIG_FILE="$(BR2_EXTERNAL_PLUTOSDR_PATH)/board/tezuka/common/uboot.config"
+BR2_TARGET_UBOOT_CONFIG_FRAGMENT_FILES="${BR2_EXTERNAL_PLUTOSDR_PATH}/board/tezuka/common/uboot-env.config ${BR2_EXTERNAL_PLUTOSDR_PATH}/board/tezuka/plutoskyr2/u-boot-config/board_frag.config"
+BR2_TARGET_UBOOT_CUSTOM_DTS_PATH="$(BR2_EXTERNAL_PLUTOSDR_PATH)/board/tezuka/plutoskyr2/u-boot-dts/zynq-pluto-sdr.dts"
+BR2_TARGET_UBOOT_NEEDS_DTC=y
+BR2_TARGET_UBOOT_NEEDS_OPENSSL=y
+BR2_TARGET_UBOOT_FORMAT_ELF=y
+
+# Host tools of the post-image scripts
+BR2_PACKAGE_HOST_BOOTGEN=y
+BR2_PACKAGE_HOST_UBOOT_TOOLS=y
+
+# IIO and the I/Q streamer
+BR2_PACKAGE_LIBIIO=y
+BR2_PACKAGE_LIBIIO_LOCAL_BACKEND=y
+BR2_PACKAGE_LIBIIO_NETWORK_BACKEND=y
+BR2_PACKAGE_LIBIIO_IIOD=y
+BR2_PACKAGE_LIBIIO_IIOD_USBD=y
+BR2_PACKAGE_LIBIIO_TESTS=y
+BR2_PACKAGE_IQNET_KMOD=y
+BR2_PACKAGE_IQNETD=y
+
+# U-Boot environment, jffs2 and the reference clock lines (S22refclk)
+BR2_PACKAGE_UBOOT_TOOLS=y
+BR2_PACKAGE_MTD=y
+# BR2_PACKAGE_MTD_NANDDUMP is not set
+# BR2_PACKAGE_MTD_NANDTEST is not set
+# BR2_PACKAGE_MTD_NANDWRITE is not set
+# BR2_PACKAGE_MTD_UBIATTACH is not set
+# BR2_PACKAGE_MTD_UBIBLOCK is not set
+# BR2_PACKAGE_MTD_UBICRC32 is not set
+# BR2_PACKAGE_MTD_UBIDETACH is not set
+# BR2_PACKAGE_MTD_UBIFORMAT is not set
+# BR2_PACKAGE_MTD_UBIMKVOL is not set
+# BR2_PACKAGE_MTD_UBINFO is not set
+# BR2_PACKAGE_MTD_UBINIZE is not set
+# BR2_PACKAGE_MTD_UBIRENAME is not set
+# BR2_PACKAGE_MTD_UBIRMVOL is not set
+# BR2_PACKAGE_MTD_UBIRSVOL is not set
+# BR2_PACKAGE_MTD_UBIUPDATEVOL is not set
+BR2_PACKAGE_LIBGPIOD=y
+BR2_PACKAGE_LIBGPIOD_TOOLS=y
+
+# Network access; bash is the login shell in overlay_base, ethtool and tc are
+# used by S96networkcong
+BR2_PACKAGE_BUSYBOX_CONFIG="${BR2_EXTERNAL_PLUTOSDR_PATH}/board/tezuka/common/busybox.config"
+BR2_PACKAGE_BUSYBOX_SHOW_OTHERS=y
+BR2_PACKAGE_BASH=y
+BR2_PACKAGE_AVAHI=y
+BR2_PACKAGE_AVAHI_DAEMON=y
+BR2_PACKAGE_AVAHI_LIBDNSSD_COMPATIBILITY=y
+# BR2_PACKAGE_AVAHI_AUTOIPD is not set
+BR2_PACKAGE_DROPBEAR=y
+BR2_PACKAGE_DROPBEAR_LOCALOPTIONS_FILE="$(BR2_EXTERNAL_PLUTOSDR_PATH)/board/tezuka/common/dropbear_localoptions.h"
+BR2_PACKAGE_DROPBEAR_CLIENT=y
+BR2_PACKAGE_RSYNC=y
+BR2_PACKAGE_IPROUTE2=y
+BR2_PACKAGE_ETHTOOL=y
+BR2_PACKAGE_IPERF3=y
+BR2_PACKAGE_STRACE=y

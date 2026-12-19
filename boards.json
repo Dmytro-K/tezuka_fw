@@ -10,6 +10,7 @@
   {"board": "fishball_mini_7020", "defconfig": "fishball_mini_7020_defconfig", "artifact": "fishball7020"},
   {"board": "nano",               "defconfig": "nano_defconfig"},
   {"board": "plutoskyr2",         "defconfig": "plutoskyr2_defconfig"},
+  {"board": "plutodirect",        "defconfig": "plutodirect_defconfig", "ci": false},
   {"board": "signalsdrpro",       "defconfig": "signalsdrpro_defconfig"},
   {"board": "pciesdr7010",        "defconfig": "pciesdr7010_defconfig"},
   {"board": "opensdrlab7010mini", "defconfig": "opensdrlab7010mini_defconfig"}

@@ -1,0 +1,40 @@
+#!/bin/sh
+#
+# DHCP servers for the USB network and, with ipaddr_eth=AP, for eth0.
+# Replaces the script of overlay_base, which also serves wlan0: without a
+# Wi-Fi configuration file udhcpd would fall back to its defaults and answer
+# on eth0.
+
+# shellcheck source=/dev/null
+. /etc/device_config
+
+start() {
+	printf "Starting udhcpd: "
+	start-stop-daemon -S -q -p /var/run/udhcpd.pid -x /usr/sbin/udhcpd -- "$UDHCPD_CONF"
+	if [ "$(fw_printenv -n ipaddr_eth 2>/dev/null)" = "AP" ]; then
+		start-stop-daemon -S -q -p /var/run/udhcpdlan.pid -x /usr/sbin/udhcpd -- \
+			/etc/udhcpdlan.conf
+	fi
+	echo "OK"
+}
+
+stop() {
+	printf "Stopping udhcpd: "
+	start-stop-daemon -K -q -p /var/run/udhcpd.pid 2>/dev/null
+	start-stop-daemon -K -q -p /var/run/udhcpdlan.pid 2>/dev/null
+	echo "OK"
+}
+
+case "$1" in
+	start)
+		start;;
+	stop)
+		stop;;
+	restart|reload)
+		stop
+		sleep 1
+		start;;
+	*)
+		echo "Usage: $0 {start|stop|restart}"
+		exit 1
+esac

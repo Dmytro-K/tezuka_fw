@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * PlutoSky Rev.2 with the pluto-direct bitstream.
+ *
+ * The board itself is described once, in the plutoskyr2 DTS (its directory
+ * is also listed in BR2_LINUX_KERNEL_CUSTOM_DTS_DIR). Only what is in the PL
+ * differs and is described here.
+ */
+#include "fishball.dts"
+
+/*
+ * Without the Maia buffers reserved-memory keeps only the default CMA pool.
+ * What matters about its alloc-ranges is that the pool stays in lowmem: then
+ * the linear mapping of the IIO DMA blocks is uncached while they are in use
+ * (see fishball.dtsi).
+ */
+/delete-node/ &maia_sdr_spectrometer;
+/delete-node/ &maia_sdr_recording;
+/delete-node/ &fpga_axi;
+
+/ {
+	/delete-node/ maia-sdr-recording;
+	/delete-node/ maia-sdr-spectrometer;
+
+	/*
+	 * Not called fpga-axi on purpose. This design always has two channels,
+	 * but the boot script shared by all boards switches to 1r1t unless the
+	 * U-Boot environment says mode=2r2t. Its edits go to
+	 * /amba/spi@e0006000/ad9361-phy@0, a path this kernel does not have,
+	 * and to /fpga-axi/cf-ad9361-dds-core-lpc@79024000, where it would
+	 * select the one-channel AD9364 core.
+	 */
+	pl_axi: pl-axi {
+		compatible = "simple-bus";
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		rx_dma: dma@7c400000 {
+			compatible = "adi,axi-dmac-1.00.a";
+			reg = <0x7c400000 0x10000>;
+			#dma-cells = <1>;
+			interrupt-parent = <&intc>;
+			interrupts = <0 57 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkc 16>;
+
+			adi,channels {
+				#size-cells = <0>;
+				#address-cells = <1>;
+
+				dma-channel@0 {
+					reg = <0>;
+					adi,source-bus-width = <64>;
+					adi,source-bus-type = <2>;
+					adi,destination-bus-width = <64>;
+					adi,destination-bus-type = <0>;
+				};
+			};
+		};
+
+		tx_dma: dma@7c420000 {
+			compatible = "adi,axi-dmac-1.00.a";
+			reg = <0x7c420000 0x10000>;
+			#dma-cells = <1>;
+			interrupt-parent = <&intc>;
+			interrupts = <0 56 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkc 16>;
+
+			adi,channels {
+				#size-cells = <0>;
+				#address-cells = <1>;
+
+				dma-channel@0 {
+					reg = <0>;
+					adi,source-bus-width = <64>;
+					adi,source-bus-type = <0>;
+					adi,destination-bus-width = <64>;
+					adi,destination-bus-type = <2>;
+				};
+			};
+		};
+
+		/*
+		 * UDP streamer, RX and TX. The driver reads presence-gpios
+		 * (EMIO 63) before touching reg: under a bitstream without the
+		 * streamer the address is not decoded.
+		 */
+		iqnet_pl: iqnet-pl@43c20000 {
+			compatible = "plutosdr-learn,iqnet-pl-1.0";
+			reg = <0x43c20000 0x1000>;
+			presence-gpios = <&gpio0 117 GPIO_ACTIVE_HIGH>;
+			ethernet = <&gem0>;
+		};
+
+		/*
+		 * The x8 FIR cores next to the AXI converters do not exist
+		 * here, so neither node has adi,axi-decimation-core-available
+		 * or adi,axi-interpolation-core-available.
+		 */
+		cf_ad9364_adc_core_0: cf-ad9361-lpc@79020000 {
+			compatible = "adi,axi-ad9361-6.00.a";
+			reg = <0x79020000 0x6000>;
+			dmas = <&rx_dma 0>;
+			dma-names = "rx";
+			spibus-connected = <&adc0_ad9364>;
+		};
+
+		cf_ad9364_dac_core_0: cf-ad9361-dds-core-lpc@79024000 {
+			compatible = "adi,axi-ad9361-dds-6.00.a";
+			reg = <0x79024000 0x1000>;
+			clocks = <&adc0_ad9364 13>;
+			clock-names = "sampl_clk";
+			dmas = <&tx_dma 0>;
+			dma-names = "tx";
+			adi,axi-dds-default-scale = <0>;
+		};
+	};
+};

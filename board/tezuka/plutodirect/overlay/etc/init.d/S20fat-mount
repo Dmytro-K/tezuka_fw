@@ -1,0 +1,38 @@
+#!/bin/sh
+#
+# Mounts the boot partition of the SD card on /boot. "make flash" writes the
+# new images there.
+
+SD_DEV=/dev/mmcblk0p1
+
+start() {
+	# absent when booted over JTAG or DFU
+	[ -e "$SD_DEV" ] || return 0
+	printf "Mounting SD on /boot: "
+	mkdir -p /boot
+	if mount "$SD_DEV" /boot; then
+		echo "OK"
+	else
+		echo "FAIL"
+		return 1
+	fi
+}
+
+stop() {
+	grep -q " /boot " /proc/mounts || return 0
+	umount /boot
+}
+
+case "$1" in
+	start)
+		start;;
+	stop)
+		stop;;
+	restart)
+		stop && start;;
+	*)
+		echo "Usage: $0 {start|stop|restart}"
+		exit 1
+esac
+
+exit $?

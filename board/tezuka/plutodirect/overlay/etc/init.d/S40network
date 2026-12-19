@@ -1,0 +1,115 @@
+#!/bin/sh
+#
+# Writes the network configuration from the U-Boot environment and brings the
+# interfaces up. Replaces the script of overlay_base, which also configures
+# Wi-Fi, switches RF ports and fills in the web page and the USB drive. The
+# variables and the eth0 MAC address are the same as there, so that the board
+# keeps its address when the firmware is changed.
+
+# shellcheck source=/dev/null
+. /etc/device_config
+
+# env_get <name> [default]: U-Boot variable without unsafe characters
+env_get() {
+	val=$(fw_printenv -n "$1" 2>/dev/null | tr -cd 'a-zA-Z0-9._-')
+	printf '%s' "${val:-$2}"
+}
+
+eth_mac() {
+	mac=$(fw_printenv -n ethaddr_eth 2>/dev/null | tr -cd '0-9a-fA-F:')
+	if echo "$mac" | grep -qE '^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$'; then
+		echo "$mac"
+		return
+	fi
+	serial=$(tr -cd '[a-zA-Z0-9]._-' < /etc/serial)
+	sha1=$(echo "${serial:-tezukafw}" | sha1sum)
+	printf '00:60:88'
+	echo "$sha1" | dd bs=1 count=6 2>/dev/null | hexdump -v -e '/1 ":%01c""%c"'
+	echo
+}
+
+write_config() {
+	ipaddr=$(env_get ipaddr 192.168.2.1)
+	ipaddr_host=$(env_get ipaddr_host 192.168.2.10)
+	netmask=$(env_get netmask 255.255.255.0)
+	ipaddr_eth=$(env_get ipaddr_eth)
+	netmask_eth=$(env_get netmask_eth 255.255.255.0)
+	gateway_eth=$(env_get gateway_eth)
+
+	hostname=$(env_get hostname "$(cat /etc/hostname)")
+	echo "$hostname" > /etc/hostname
+
+	if [ "$(env_get enable_ipv6 no)" = "yes" ]; then
+		echo 0 > /proc/sys/net/ipv6/conf/all/disable_ipv6
+	else
+		echo 1 > /proc/sys/net/ipv6/conf/all/disable_ipv6
+	fi
+
+	# DHCP server for the host on the USB cable
+	cat > "$UDHCPD_CONF" <<-EOF
+		start $ipaddr_host
+		end $ipaddr_host
+		interface usb0
+		option subnet $netmask
+	EOF
+
+	# DHCP server on eth0, started by S41network when ipaddr_eth=AP
+	cat > /etc/udhcpdlan.conf <<-EOF
+		start 192.168.4.10
+		end 192.168.4.100
+		interface eth0
+		option subnet 255.255.255.0
+		pidfile /var/run/udhcpdlan.pid
+	EOF
+
+	{
+		printf "auto lo\niface lo inet loopback\n\n"
+		printf "auto usb0\niface usb0 inet static\n"
+		printf "\taddress %s\n\tnetmask %s\n\n" "$ipaddr" "$netmask"
+		printf "auto usb1\niface usb1 inet dhcp\n\n"
+		printf "auto eth0\n"
+		case "$ipaddr_eth" in
+			"" | dhcp)
+				printf "iface eth0 inet dhcp\n"
+				;;
+			AP)
+				printf "iface eth0 inet static\n"
+				printf "\taddress 192.168.4.1\n\tnetmask 255.255.255.0\n"
+				;;
+			*)
+				printf "iface eth0 inet static\n"
+				printf "\taddress %s\n\tnetmask %s\n" "$ipaddr_eth" "$netmask_eth"
+				[ -z "$gateway_eth" ] || printf "\tgateway %s\n" "$gateway_eth"
+				;;
+		esac
+		printf "\thwaddress ether %s\n" "$(eth_mac)"
+	} > "$IFAC"
+}
+
+start() {
+	mkdir -p /run/network
+	write_config
+	printf "Starting network: "
+	/bin/hostname -F /etc/hostname
+	/sbin/ifup -a 2>&1 | logger -t ifup
+	echo "OK"
+}
+
+stop() {
+	printf "Stopping network: "
+	/sbin/ifdown -a
+	echo "OK"
+}
+
+case "$1" in
+	start)
+		start;;
+	stop)
+		stop;;
+	restart|reload)
+		stop
+		start;;
+	*)
+		echo "Usage: $0 {start|stop|restart}"
+		exit 1
+esac
