@@ -517,7 +517,7 @@ static int iio_ioctl(dev_state_t *d, int dev, unsigned int nr, void *arg)
 }
 
 /* what every START ioctl expects of the buffer; 0 or errno */
-static int claim(int fd, int dev)
+static int claim(int fd, int dev, int enabled)
 {
     dev_state_t *d = &devs[dev];
 
@@ -526,7 +526,7 @@ static int claim(int fd, int dev)
         event("VIOLATION buffer_fd is not dev%d", dev);
         return EINVAL;
     }
-    if (0 == d->blocks_n || d->blocks_n != d->enqueued_n || d->enabled)
+    if (0 == d->blocks_n || d->blocks_n != d->enqueued_n || enabled != d->enabled)
     {
         event("VIOLATION dev%d START with %u/%u blocks enqueued, enabled %d", dev, d->enqueued_n,
               d->blocks_n, d->enabled);
@@ -602,7 +602,7 @@ static int iqnet_ioctl(int fd, unsigned long req, void *arg)
             {
                 return fail(EBUSY);
             }
-            e = claim(s->buffer_fd, RX_DEV);
+            e = claim(s->buffer_fd, RX_DEV, 0);
             if (e)
             {
                 return fail(e);
@@ -620,7 +620,8 @@ static int iqnet_ioctl(int fd, unsigned long req, void *arg)
             e = injected_error();
             e = e ? e : 0 <= rx_owner ? EBUSY : 0;
             e = e ? e : (s->flags || s->reserved[0] || !valid_factor(s->decim)) ? EINVAL : 0;
-            e = e ? e : claim(s->buffer_fd, RX_DEV);
+            /* armed first, the PL would send samples in the previous format */
+            e = e ? e : claim(s->buffer_fd, RX_DEV, 1);
             if (e)
             {
                 return fail(e);
@@ -657,7 +658,7 @@ static int iqnet_ioctl(int fd, unsigned long req, void *arg)
             e = injected_error();
             e = e ? e : ctl("no_tx", 0) ? EOPNOTSUPP : 0 <= tx_owner ? EBUSY : 0;
             e = e ? e : (s->flags || s->reserved[0] || !valid_factor(s->interp)) ? EINVAL : 0;
-            e = e ? e : claim(s->buffer_fd, TX_DEV);
+            e = e ? e : claim(s->buffer_fd, TX_DEV, 0);
             e = e ? e : tx_model_start(s);
             if (e)
             {
@@ -796,6 +797,39 @@ int open(const char *path, int flags, ...)
     return fd;
 }
 
+/* ad9361_available_scan_masks of the kernel, with patch 0013: no other set of channels starts */
+static int rx_mask_allowed(void)
+{
+    static const unsigned int masks[] = {0x1, 0x2, 0x4, 0x8, 0x3, 0xc, 0x5, 0xa, 0xf};
+    char path[PATH_MAX], v;
+    unsigned int mask = 0, i;
+
+    for (i = 0; i < 4; i++)
+    {
+        int fd;
+
+        snprintf(path, sizeof(path), "%s/sys/bus/iio/devices/iio:device1/scan_elements/in_voltage%u_en",
+                 root(), i);
+        fd = real_open(path, O_RDONLY | O_CLOEXEC);
+        if (0 <= fd)
+        {
+            if (1 == read(fd, &v, 1) && '1' == v)
+            {
+                mask |= 1u << i;
+            }
+            real_close(fd);
+        }
+    }
+    for (i = 0; i < sizeof(masks) / sizeof(masks[0]); i++)
+    {
+        if (masks[i] == mask)
+        {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 DIR *opendir(const char *path)
 {
     char mapped[PATH_MAX];
@@ -845,9 +879,14 @@ ssize_t write(int fd, const void *buf, size_t len)
     {
         return fail((int)ctl("enable_errno", 0));
     }
-    if (on != d->claimed)
+    /* START of the kernel path checks itself that the buffer was not enabled before it */
+    if (on ? TX_DEV == info->dev && !d->claimed : d->claimed)
     {
         event("VIOLATION dev%d enable=%d, claimed=%d", info->dev, on, d->claimed);
+    }
+    if (on && RX_DEV == info->dev && !rx_mask_allowed())
+    {
+        return fail(EINVAL);
     }
     if (!on && d->claimed)
     {

@@ -98,6 +98,9 @@ _Static_assert(sizeof(struct legacy_block) == 32, "iio_buffer_block ABI");
 #define IIO_SYSFS_DIR "/sys/bus/iio/devices"
 #define IIO_RX_NAME "cf-ad9361-lpc"
 #define IIO_TX_NAME "cf-ad9361-dds-core-lpc"
+#define IIO_PHY_NAME "ad9361-phy"
+#define RX_LO_POWERDOWN "out_altvoltage0_RX_LO_powerdown"
+#define TX_LO_POWERDOWN "out_altvoltage1_TX_LO_powerdown"
 #define IIO_MAX_ELEMENTS 4u /* I and Q of two channels */
 
 #define MAX_CLIENTS 4
@@ -182,6 +185,7 @@ struct stream
     int iqnet_fd;
     struct iio_buf buf;
     struct start_req req;
+    int lo_woken; /* the RX LO was powered down before START */
     struct in_addr dst;
     struct in_addr src;
 };
@@ -193,6 +197,7 @@ struct tx_stream
     int iqnet_fd; /* not shared with RX: closing it stops what it started */
     struct iio_buf buf;
     struct tx_start_req req;
+    int lo_woken; /* the TX LO was powered down before TXSTART */
     struct in_addr host;
     unsigned int fifo_bytes;
 };
@@ -343,6 +348,47 @@ static int iio_buf_locate(struct iio_buf *b, const char *name)
     snprintf(b->devdir, sizeof(b->devdir), IIO_SYSFS_DIR "/iio:device%d", dev);
     snprintf(b->devnode, sizeof(b->devnode), "/dev/iio:device%d", dev);
     return 0;
+}
+
+/*
+ * SoapySDR powers the LO of a direction down when it closes the stream. A
+ * client that only talks to this daemon would then stream without RF and see
+ * no error. Returns 1 if the LO was down and is on now; lo_sleep() undoes it.
+ * Streaming works without this, so problems are only logged.
+ */
+static int lo_wake(const char *attr)
+{
+    struct iio_buf phy;
+    char path[256], val[16];
+    int ret = iio_buf_locate(&phy, IIO_PHY_NAME);
+
+    if (!ret)
+    {
+        snprintf(path, sizeof(path), "%s/%s", phy.devdir, attr);
+        ret = sysfs_read(path, val, sizeof(val));
+        if (!ret && strcmp(val, "0") == 0)
+            return 0;
+        if (!ret)
+            ret = sysfs_write(path, "0");
+    }
+    if (ret)
+    {
+        syslog(LOG_WARNING, "%s: %s", attr, strerror(-ret));
+        return 0;
+    }
+    syslog(LOG_INFO, "%s: LO was off, on for this stream", attr);
+    return 1;
+}
+
+static void lo_sleep(const char *attr)
+{
+    struct iio_buf phy;
+    int ret = iio_buf_locate(&phy, IIO_PHY_NAME);
+
+    if (!ret)
+        ret = devattr_write(&phy, attr, "1");
+    if (ret)
+        syslog(LOG_ERR, "%s=1: %s", attr, strerror(-ret));
 }
 
 /* number of <dir>_voltageN scan elements: 4, or 2 with the AD9361 in 1R1T */
@@ -710,6 +756,9 @@ static int stream_stop(struct stream *s)
         s->iqnet_fd = -1;
     }
     iio_buf_release(&s->buf, stop_err != 0);
+    if (s->lo_woken)
+        lo_sleep(RX_LO_POWERDOWN);
+    s->lo_woken = 0;
     s->owner = NULL;
     return stop_err;
 }
@@ -885,20 +934,29 @@ static int stream_start(struct stream *s, const struct start_req *rq, struct in_
     if (s->iqnet_fd < 0)
         goto fail;
 
-    if (rq->path == IQNET_PATH_PL)
-        ret = stream_pl_start(s, err, errlen);
-    else
-        ret = stream_kernel_start(s, err, errlen);
-    if (ret)
-        goto fail;
-    s->active = 1;
+    s->lo_woken = lo_wake(RX_LO_POWERDOWN);
 
     /*
-     * Enable only now: no DMA block completes before the module owns them,
-     * and the PL streamer is armed before the first word of a CS12 burst.
+     * The order differs. The PL streamer sends from the moment it is armed,
+     * and only buffer/enable=1 hands the scan elements, which select format
+     * and channel, to the PL: armed first, it would send samples of the
+     * previous stream's format. The module needs the opposite, so that no
+     * DMA block completes before it owns them.
      */
-    if (iio_buf_enable(&s->buf, err, errlen))
-        goto fail;
+    if (rq->path == IQNET_PATH_PL)
+    {
+        if (iio_buf_enable(&s->buf, err, errlen) || stream_pl_start(s, err, errlen))
+            goto fail;
+        s->active = 1;
+    }
+    else
+    {
+        if (stream_kernel_start(s, err, errlen))
+            goto fail;
+        s->active = 1;
+        if (iio_buf_enable(&s->buf, err, errlen))
+            goto fail;
+    }
 
     {
         char sa[INET_ADDRSTRLEN], da[INET_ADDRSTRLEN];
@@ -962,6 +1020,9 @@ static int tx_stop(struct tx_stream *t)
         t->iqnet_fd = -1;
     }
     iio_buf_release(&t->buf, 0);
+    if (t->lo_woken)
+        lo_sleep(TX_LO_POWERDOWN);
+    t->lo_woken = 0;
     t->owner = NULL;
     return stop_err;
 }
@@ -1102,6 +1163,7 @@ static int tx_start(struct tx_stream *t, const struct tx_start_req *rq, struct i
         goto fail;
     }
     t->active = 1;
+    t->lo_woken = lo_wake(TX_LO_POWERDOWN);
 
     /* only now: this connects the DAC to the PL path, which plays zeros so far */
     if (iio_buf_enable(&t->buf, err, errlen))

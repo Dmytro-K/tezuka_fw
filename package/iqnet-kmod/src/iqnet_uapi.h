@@ -68,12 +68,14 @@ struct iqnet_stats {
 /*
  * IQNET_IOC_PL_START: stream the IIO buffer through the PL streamer.
  *
- * Same preconditions as IQNET_IOC_START (scan elements selected, blocks
- * allocated and enqueued, buffer not yet enabled). The module claims the
- * buffer, resolves the next-hop MAC, programs the streamer and arms it;
- * userspace then writes buffer/enable=1. No block ever completes: the
- * streamer keeps the DMA input idle while armed. The decimation applies
- * until the stream stops; it then returns to 1 for the IIO path.
+ * Scan elements selected, blocks allocated and enqueued as for
+ * IQNET_IOC_START, but with buffer/enable=1 already written: that is what
+ * hands the scan elements, hence format and channel, to the PL, and the
+ * streamer sends from the moment it is armed. Until then the DMA fills the
+ * blocks with data nobody reads. The module claims the buffer, resolves the
+ * next-hop MAC, programs the streamer and arms it, which keeps the DMA
+ * input idle. The decimation applies until the stream stops; it then
+ * returns to 1 for the IIO path.
  *
  * Errors: ENODEV no streamer in the bitstream, EOPNOTSUPP the streamer has
  * no decimation (or not this much), EAGAIN next-hop MAC not

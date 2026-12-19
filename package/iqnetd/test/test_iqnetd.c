@@ -119,6 +119,9 @@ static const char *get_file(const char *rel)
     return buf;
 }
 
+#define RX_LO IIO "/iio:device0/out_altvoltage0_RX_LO_powerdown"
+#define TX_LO IIO "/iio:device0/out_altvoltage1_TX_LO_powerdown"
+
 static void board_create(unsigned int elements_n)
 {
     static const char *const names[] = {"ad9361-phy", "cf-ad9361-lpc", "cf-ad9361-dds-core-lpc"};
@@ -134,6 +137,8 @@ static void board_create(unsigned int elements_n)
         put_file(rel, names[d]);
         if (0 == d)
         {
+            put_file(RX_LO, "0\n");
+            put_file(TX_LO, "0\n");
             continue;
         }
         snprintf(rel, sizeof(rel), IIO "/iio:device%u/buffer/enable", d);
@@ -586,6 +591,38 @@ static void test_tx_session(void)
     teardown();
 }
 
+/* SoapySDR leaves the LO of a closed stream off; a stream needs it, and only for its time */
+static void test_lo_powerdown(void)
+{
+    int a;
+
+    setup("LO powerdown", 4, "");
+    a = conn();
+    put_file(RX_LO, "1\n");
+    put_file(TX_LO, "1\n");
+    EXPECT(a, "START 5 cs16 path=pl", "OK 1440 0");
+    CHECK('0' == *get_file(RX_LO) && '1' == *get_file(TX_LO), "RX start");
+    EXPECT(a, "TXSTART 6 cs16", "OK 30434 262144 8952");
+    CHECK('0' == *get_file(TX_LO), "TX start");
+    EXPECT(a, "STOP", "OK");
+    CHECK('1' == *get_file(RX_LO) && '0' == *get_file(TX_LO), "RX stop");
+    close(a);
+    CHECK(log_wait("dev1 close\n") && log_wait("TX_LO_powerdown=1"), "log:\n%s", board_log());
+    CHECK('1' == *get_file(TX_LO), "TX stop");
+
+    /* an LO that was on stays on */
+    put_file(RX_LO, "0\n");
+    put_file(TX_LO, "0\n");
+    a = conn();
+    EXPECT(a, "START 5 cs16", "OK 1440 1048320");
+    EXPECT(a, "STOP", "OK");
+    EXPECT(a, "TXSTART 6 cs16", "OK 30434 262144 8952");
+    EXPECT(a, "TXSTOP", "OK");
+    CHECK('0' == *get_file(RX_LO) && '0' == *get_file(TX_LO), "LO turned off");
+    close(a);
+    teardown();
+}
+
 static void test_concurrent(void)
 {
     int a, b, c, d, e;
@@ -623,7 +660,7 @@ static void test_concurrent(void)
     close(a);
     EXPECT(c, "START 6002 cs12 path=pl", "OK 1440 0");
     CHECK(log_order("PL_START 127.0.0.1:6000", "RX stopped", "dev0 enable=0", "dev0 close",
-                    "PL_START 127.0.0.1:6002", "dev0 enable=1", NULL),
+                    "dev0 enable=1", "PL_START 127.0.0.1:6002", NULL),
           "log:\n%s", board_log());
     /* both streams belong to c now; SIGTERM has to release them */
     teardown();
@@ -1116,6 +1153,7 @@ int main(int argc, char **argv)
     test_rx_channels_decim();
     test_bad_lines();
     test_tx_session();
+    test_lo_powerdown();
     test_concurrent();
     test_same_round();
     test_reconnect_storm();
