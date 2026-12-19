@@ -248,6 +248,57 @@ def test_format_and_usage_errors(tmp_path):
     assert 2 == e.value.code
 
 
+def loop_capture(samples, start, lead, bits=12):
+    """Idle zeros, then the stream of iqnet_tx -w pattern from sample ``start``."""
+    i, q = iqcmp.pattern_iq(start + samples, 8 == bits)
+    z = np.zeros(lead, dtype=np.int16)
+    return np.concatenate([z, i[start:], z]), np.concatenate([z, q[start:], z])
+
+
+@pytest.mark.parametrize("mode", ["cs16", "cs12"])
+def test_check_continuous(tmp_path, mode):
+    i, q = loop_capture(300000, 5, 1000)
+    data = iqcmp.pack_cs16(i, q) if "cs16" == mode else iqcmp.pack_cs12(i, q)[0]
+    rc, text = run(["check", write(tmp_path / "a", data), "--mode", mode, "--tx-mode", mode])
+    assert rc == iqcmp.EXIT_MATCH, text
+    assert "0 break(s)" in text
+
+
+def test_check_cs8_pattern_repeats(tmp_path):
+    i, q = loop_capture(65536, 0, 0, bits=8)
+    f = write(tmp_path / "a", iqcmp.pack_cs16(np.tile(i, 3), np.tile(q, 3)))
+    assert run(["check", f, "--mode", "cs16", "--tx-mode", "cs8"])[0] == iqcmp.EXIT_MATCH
+    assert run(["check", f, "--mode", "cs16"])[0] == iqcmp.EXIT_MISMATCH
+
+
+def test_check_two_channels(tmp_path):
+    i, q = loop_capture(20000, 0, 0)
+    both = np.empty(4 * len(i), dtype="<i2")
+    both[0::4], both[1::4], both[2::4], both[3::4] = i, q, ~i, ~q
+    f = write(tmp_path / "a", both.tobytes())
+    rc, text = run(["check", f, "--mode", "cs16", "--channels", "3"])
+    assert rc == iqcmp.EXIT_MATCH, text
+    swapped = write(tmp_path / "b", both.reshape(-1, 2, 2)[:, ::-1].tobytes())
+    assert run(["check", swapped, "--mode", "cs16", "--channels", "3"])[0] == iqcmp.EXIT_MISMATCH
+
+
+@pytest.mark.parametrize("fault", ["lost", "zeros", "bit", "swapped", "silence"])
+def test_check_finds_faults(tmp_path, fault):
+    i, q = loop_capture(20000, 0, 100)
+    if "lost" == fault:
+        i, q = np.delete(i, 9000), np.delete(q, 9000)
+    elif "zeros" == fault:
+        i[9000:9100] = q[9000:9100] = 0
+    elif "bit" == fault:
+        q[9000] ^= 1
+    elif "swapped" == fault:
+        i, q = q, i
+    else:
+        i, q = 0 * i, 0 * q
+    f = write(tmp_path / "a", iqcmp.pack_cs16(i, q))
+    assert run(["check", f, "--mode", "cs16"])[0] == iqcmp.EXIT_MISMATCH
+
+
 def test_unrelated_captures_mismatch(tmp_path):
     rng = np.random.default_rng(1)
     a = write(tmp_path / "a.bin", rng.integers(0, 256, 40000, dtype=np.uint8))

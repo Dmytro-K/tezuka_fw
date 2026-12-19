@@ -67,6 +67,20 @@ The FIFO of the board holds 256 KiB, which is 2.2 ms at 118 MB/s. A host that do
 not run the tool for that long causes an underflow. The tool asks for real-time
 priority, which needs root or `CAP_SYS_NICE` (`-v` says if it was refused).
 
+## Bit-exact check without RF
+
+In the digital loopback of the AD9361 (`loopback = 1`) the samples come back
+through the receiver. Every sample of `-w pattern` tells its own number, so one
+capture is enough to find lost or altered ones:
+
+    iio_attr -u ip:10.10.11.20 -D ad9361-phy loopback 1
+    ./iqnet_tx -m cs16 -w pattern -s 20 &
+    ../iqnet_rx/iqnet_rx -T pl -m cs16 -s 1 -o loop.bin
+    ../iqnet_rx/iqcmp.py check loop.bin --mode cs16
+    iio_attr -u ip:10.10.11.20 -D ad9361-phy loopback 0
+
+The transmitter still radiates meanwhile; turn `hardwaregain` of the outputs down.
+
 ## Exit status
 
 | status | meaning |

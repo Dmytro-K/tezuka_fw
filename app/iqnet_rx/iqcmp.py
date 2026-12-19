@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """iqcmp - check that two IQ captures carry the same bytes (FR-002).
 
-Two subcommands:
+Three subcommands:
 
 gen
     Writes a cyclic TX pattern for ``iio_writedev`` on ``cf-ad9361-dds-core-lpc``
@@ -16,6 +16,11 @@ cmp A B --mode cs16|cs8|cs12
     finds the sample offset between them, and compares the overlap bit for bit: first
     as samples, then as raw packed bytes (CS16/CS8 always; CS12 as whole 24-byte bursts
     when both burst grids line up).
+
+check FILE --mode cs16|cs12
+    Checks one capture of ``iqnet_tx -w pattern`` through the digital loopback: every
+    sample of the pattern tells its own number, so lost, repeated, swapped or altered
+    samples show without a second capture.
 
 Exit status: 0 match, 1 mismatch (or no alignment), 2 usage or format error.
 
@@ -573,6 +578,81 @@ def cmd_cmp(args, out):
     return EXIT_MATCH if ok else EXIT_MISMATCH
 
 
+def pattern_number(i, q, bits):
+    """Number of each sample in the pattern of ``iqnet_tx -w pattern``, modulo 2**(2 * bits)."""
+    mask = (1 << bits) - 1
+    a, k = (PAT12_A, PAT12_K) if 12 == bits else (PAT8_A, PAT8_K)
+    low = np.asarray(i, dtype=np.int64) & mask
+    high = (np.asarray(q, dtype=np.int64) - a * low - k) & mask
+    return (high << bits) | low
+
+
+def check_channel(i, q, idle, valid, args, out):
+    """True if the capture holds the pattern without a break, idle zeros at the ends aside."""
+    bits = 8 if "cs8" == args.tx_mode else 12
+    used = np.flatnonzero(valid & ~idle)
+    if 4096 > len(used):
+        print(f"  only {len(used)} samples that are not zero: no signal", file=out)
+        return False
+    first, last = int(used[0]), int(used[-1])
+    pos = first + np.flatnonzero(valid[first : last + 1])
+    i, q, idle = i[pos], q[pos], idle[pos]
+    shift = (pattern_number(i, q, bits) - pos) % (1 << (2 * bits))
+    cuts = np.flatnonzero(np.diff(shift)) + 1
+    runs = np.diff(np.concatenate(([0], cuts, [len(pos)])))
+    zeros = int(np.count_nonzero(idle))
+    print(
+        f"  samples {first}..{last}: {len(cuts)} break(s), longest run {int(runs.max())} "
+        f"of {len(pos)}, {zeros} zero(s)",
+        file=out,
+    )
+    for c in cuts[: args.max_report]:
+        print(
+            f"    sample {int(pos[c])}: ({int(i[c])}, {int(q[c])}), pattern jumps by "
+            f"{int(shift[c] - shift[c - 1])}",
+            file=out,
+        )
+    return 0 == len(cuts)
+
+
+def cmd_check(args, out):
+    if 3 == args.channels and "cs16" != args.mode:
+        print("iqcmp: --channels 3 needs --mode cs16", file=sys.stderr)
+        return EXIT_USAGE
+    try:
+        cap = load(args.file, args.mode)
+    except FormatError as e:
+        print(f"iqcmp: {e}", file=sys.stderr)
+        return EXIT_USAGE
+    if "cs16" == args.mode:
+        v = cap.raw.view("<i2").astype(np.int32)
+        i, q = v[0::2], v[1::2]
+    else:
+        i, q = sext12((cap.key >> 12).astype(np.int32)), sext12((cap.key & 0xFFF).astype(np.int32))
+    valid = np.ones(len(i), dtype=bool) if cap.valid is None else cap.valid
+    n = 2 if 3 == args.channels else 1
+    ok = True
+    for c in range(n):
+        second = 2 == args.channels or 1 == c
+        ci, cq = i[c::n], q[c::n]
+        # iqnet_tx sends the complement on the second channel, but only next to the first
+        if 1 == c:
+            ci, cq = ~ci, ~cq
+        low_bits = 0
+        if "cs8" == args.tx_mode:
+            # the PL puts the 8 bits on top of the 12
+            low_bits = int(np.count_nonzero((i[c::n] | q[c::n]) & 0xF))
+            ci, cq = ci >> 4, cq >> 4
+        print(f"channel {2 if second else 1}:", file=out)
+        if low_bits:
+            print(f"  {low_bits} samples with more than 8 bits", file=out)
+        idle = (i[c::n] == 0) & (q[c::n] == 0)
+        ok &= 0 == low_bits
+        ok &= check_channel(ci, cq, idle, valid[c::n], args, out)
+    print(f"result: {'MATCH' if ok else 'MISMATCH'}", file=out)
+    return EXIT_MATCH if ok else EXIT_MISMATCH
+
+
 def build_parser():
     p = argparse.ArgumentParser(
         prog="iqcmp", description="TX counter pattern and bit-exact comparison of IQ captures"
@@ -606,6 +686,20 @@ def build_parser():
         "--min-overlap", type=int, default=1024, help="minimum overlap in samples (default 1024)"
     )
     c.add_argument("--max-report", type=int, default=5, help="mismatches to print (default 5)")
+
+    k = sub.add_parser("check", help="check a loopback capture of iqnet_tx -w pattern")
+    k.add_argument("file", help="capture (iqnet_rx -o)")
+    k.add_argument("--mode", required=True, choices=["cs16", "cs12"], help="format of iqnet_rx")
+    k.add_argument(
+        "--channels", type=int, default=1, choices=[1, 2, 3], help="-c of both tools (default 1)"
+    )
+    k.add_argument(
+        "--tx-mode",
+        default="cs16",
+        choices=["cs16", "cs12", "cs8"],
+        help="format of iqnet_tx; cs8 has its own pattern (default cs16)",
+    )
+    k.add_argument("--max-report", type=int, default=5, help="breaks to print (default 5)")
     return p
 
 
@@ -614,6 +708,8 @@ def main(argv=None, out=None):
     args = build_parser().parse_args(argv)
     if "gen" == args.cmd:
         return cmd_gen(args, out)
+    if "check" == args.cmd:
+        return cmd_check(args, out)
     for ph in (args.phase_a, args.phase_b):
         if ph is not None and not 0 <= ph < CS12_BURST:
             print("iqcmp: --phase-a/--phase-b must be 0..23", file=sys.stderr)
