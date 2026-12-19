@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: MIT
 /*
- * iqnetd - control daemon for zero-copy UDP IQ streaming (iqnet).
+ * iqnetd - control daemon for UDP IQ streaming (iqnet).
  *
  * Listens on TCP port IQNET_CTRL_PORT and implements the control protocol
- * described in iqnet_proto.h (one client at a time). On START it prepares
- * the RX IIO buffer of "cf-ad9361-lpc" (scan elements, legacy mmap block
- * API: alloc + enqueue every block), hands it over to the iqnet kernel
- * module via IQNET_IOC_START (iqnet_uapi.h) and only then sets
+ * described in iqnet_proto.h for up to MAX_CLIENTS connections in one poll
+ * loop. The board has one RX stream and one TX stream; they are independent
+ * and each belongs to the connection that started it.
+ *
+ * START prepares the RX IIO buffer of "cf-ad9361-lpc" (scan elements,
+ * legacy mmap block API: alloc + enqueue every block), hands it over to the
+ * iqnet kernel module via IQNET_IOC_START (iqnet_uapi.h) and only then sets
  * buffer/enable=1, so the first DMA block already goes to the network. The
  * module streams the DMA blocks to <TCP peer>:<udp_port> without any CPU
  * copy, from the local address the control connection arrived on.
@@ -16,7 +19,12 @@
  * it; enabling the buffer only makes the IIO driver enable the channels),
  * IQNET_IOC_PL_START arms the streamer, then buffer/enable=1 starts it.
  *
- * STOP, closing the TCP connection or SIGTERM tear either stream down again.
+ * TXSTART does the same with the TX buffer of "cf-ad9361-dds-core-lpc" and
+ * IQNET_IOC_PL_TX_START: the PL feeds the DAC from the datagrams of the
+ * host, enabling the buffer only switches the DAC core from its DDS to the
+ * DMA path.
+ *
+ * STOP / TXSTOP, closing the TCP connection or SIGTERM tear a stream down.
  *
  * Usage: iqnetd [-f] [-p ctrl_port] [-F iqnet_flags]
  *   -f  stay in foreground (also log to stderr)
@@ -89,14 +97,19 @@ _Static_assert(sizeof(struct legacy_block) == 32, "iio_buffer_block ABI");
 
 #define IIO_SYSFS_DIR "/sys/bus/iio/devices"
 #define IIO_RX_NAME "cf-ad9361-lpc"
+#define IIO_TX_NAME "cf-ad9361-dds-core-lpc"
+#define IIO_MAX_ELEMENTS 4u /* I and Q of two channels */
+
+#define MAX_CLIENTS 4
 
 #define MAX_BLOCK_SIZE (16u << 20) /* iio_dma_buffer_max_block_size default */
 
-/* path=pl: one block that only makes the IIO driver enable the channels */
+/* PL paths: one block that only makes the IIO driver enable the channels */
 #define PL_BLOCK_SIZE 4096u
-/* IQNET_IOC_PL_START -EAGAIN (next-hop MAC not resolved yet): retries */
+/* IQNET_IOC_PL_(TX_)START -EAGAIN (next-hop MAC not resolved yet): retries */
 #define PL_START_TRIES 10
 #define PL_START_RETRY_MS 100
+#define PL_MAX_FACTOR 8u /* decimation and interpolation */
 
 /* one UDP_SEGMENT super-datagram must fit the IPv4 total length limit */
 _Static_assert(IQNET_MAX_GSO *(IQNET_HDR_LEN + IQNET_STD_PAYLOAD) <= 65535 - 20 - 8,
@@ -108,48 +121,87 @@ _Static_assert(IQNET_MAX_GSO *(IQNET_HDR_LEN + IQNET_STD_PAYLOAD) <= 65535 - 20 
 struct mode_desc
 {
     const char *name;
-    const char *enable[2]; /* scan elements to enable, NULL terminated */
-    unsigned int bytes_per_datum;
+    unsigned int rx_elements; /* scan elements of channel 1: bit 0 = I, bit 1 = Q */
+    unsigned int tx_format;   /* IQNET_FMT_* */
 };
 
+/* the RX packer in the PL takes its format from which elements are enabled */
 static const struct mode_desc modes[] = {
-    {"cs12", {"in_voltage1_en", NULL}, 2},
-    {"cs8", {"in_voltage0_en", NULL}, 2},
-    {"cs16", {"in_voltage0_en", "in_voltage1_en"}, 4},
+    {"cs12", 0x2, IQNET_FMT_CS12},
+    {"cs8", 0x1, IQNET_FMT_CS8},
+    {"cs16", 0x3, IQNET_FMT_CS16},
 };
 
 struct start_req
 {
     unsigned int udp_port;
     const struct mode_desc *mode;
-    unsigned int path;    /* IQNET_PATH_KERNEL or IQNET_PATH_PL */
+    unsigned int path;     /* IQNET_PATH_KERNEL or IQNET_PATH_PL */
+    unsigned int channels; /* bit mask */
+    unsigned int decim;
     unsigned int payload; /* IQ bytes per datagram */
     unsigned int blocks;
     unsigned int block_size;
     unsigned int gso;
 };
 
-struct stream
+struct tx_start_req
 {
-    int active; /* IQNET_IOC_START or IQNET_IOC_PL_START succeeded */
-    int iio_fd;
-    int iqnet_fd;
-    int buf_enabled;  /* we wrote buffer/enable=1 */
+    unsigned int udp_port;
+    const struct mode_desc *mode;
+    unsigned int channels; /* bit mask */
+    unsigned int interp;
+    unsigned int start_level; /* bytes, 0 = kernel default */
+    unsigned int status_us;   /* 0 = kernel default */
+};
+
+struct client
+{
+    int fd; /* -1 = free slot */
+    struct in_addr peer;
+    char line[LINE_MAX_LEN];
+    size_t line_len;
+    int line_overflow;
+    int broken; /* a reply could not be sent */
+};
+
+/* an IIO DMA buffer prepared for the iqnet module */
+struct iio_buf
+{
+    int fd;
+    int enabled;      /* we wrote buffer/enable=1 */
     int blocks_alloc; /* IIO_BLOCK_ALLOC_IOCTL succeeded */
     char devdir[128]; /* /sys/bus/iio/devices/iio:deviceN */
     char devnode[64]; /* /dev/iio:deviceN */
+};
+
+struct stream
+{
+    int active; /* IQNET_IOC_START or IQNET_IOC_PL_START succeeded */
+    const struct client *owner;
+    int iqnet_fd;
+    struct iio_buf buf;
     struct start_req req;
     struct in_addr dst;
     struct in_addr src;
 };
 
-struct client
+struct tx_stream
 {
-    int fd; /* -1 = no client */
-    struct in_addr peer;
-    char line[LINE_MAX_LEN];
-    size_t line_len;
-    int line_overflow;
+    int active; /* IQNET_IOC_PL_TX_START succeeded */
+    const struct client *owner;
+    int iqnet_fd; /* not shared with RX: closing it stops what it started */
+    struct iio_buf buf;
+    struct tx_start_req req;
+    struct in_addr host;
+    unsigned int fifo_bytes;
+};
+
+struct server
+{
+    struct client clients[MAX_CLIENTS];
+    struct stream rx;
+    struct tx_stream tx;
 };
 
 static volatile sig_atomic_t g_quit;
@@ -211,16 +263,44 @@ static int sysfs_read(const char *path, char *buf, size_t len)
     return 0;
 }
 
-static int devattr_write(const struct stream *s, const char *attr, const char *val)
+static int xioctl(int fd, unsigned long req, void *arg)
+{
+    int ret;
+
+    do
+    {
+        ret = ioctl(fd, req, arg);
+    } while (ret < 0 && errno == EINTR);
+    return ret;
+}
+
+static void sleep_ms(unsigned int ms)
+{
+    struct timespec ts = {.tv_sec = (time_t)(ms / 1000u),
+                          .tv_nsec = (long)(ms % 1000u) * 1000000L};
+
+    while (nanosleep(&ts, &ts) < 0 && errno == EINTR)
+        ;
+}
+
+/* ----------------------------------------------------------- IIO buffer */
+
+static void iio_buf_init(struct iio_buf *b)
+{
+    memset(b, 0, sizeof(*b));
+    b->fd = -1;
+}
+
+static int devattr_write(const struct iio_buf *b, const char *attr, const char *val)
 {
     char path[256];
 
-    snprintf(path, sizeof(path), "%s/%s", s->devdir, attr);
+    snprintf(path, sizeof(path), "%s/%s", b->devdir, attr);
     return sysfs_write(path, val);
 }
 
-/* find iio:deviceN whose name is IIO_RX_NAME; returns N or -errno */
-static int find_rx_device(void)
+/* find iio:deviceN with this name; returns N or -errno */
+static int find_iio_device(const char *want)
 {
     struct dirent *de;
     DIR *d;
@@ -243,7 +323,7 @@ static int find_rx_device(void)
         snprintf(path, sizeof(path), IIO_SYSFS_DIR "/%s/name", de->d_name);
         if (sysfs_read(path, name, sizeof(name)) != 0)
             continue;
-        if (strcmp(name, IIO_RX_NAME) == 0)
+        if (strcmp(name, want) == 0)
         {
             found = (int)n;
             break;
@@ -253,21 +333,48 @@ static int find_rx_device(void)
     return found;
 }
 
-/* disable every scan element, then enable the ones of the mode */
-static int set_scan_elements(const struct stream *s, const struct mode_desc *m, char *err,
-                             size_t errlen)
+/* fill in the paths of the device with this name; 0 or -errno */
+static int iio_buf_locate(struct iio_buf *b, const char *name)
 {
-    char dir[200];
+    int dev = find_iio_device(name);
+
+    if (dev < 0)
+        return dev;
+    snprintf(b->devdir, sizeof(b->devdir), IIO_SYSFS_DIR "/iio:device%d", dev);
+    snprintf(b->devnode, sizeof(b->devnode), "/dev/iio:device%d", dev);
+    return 0;
+}
+
+/* number of <dir>_voltageN scan elements: 4, or 2 with the AD9361 in 1R1T */
+static unsigned int scan_elements_n(const struct iio_buf *b, const char *dir)
+{
+    char path[256];
+    unsigned int n;
+
+    for (n = 0; n < IIO_MAX_ELEMENTS; n++)
+    {
+        snprintf(path, sizeof(path), "%s/scan_elements/%s_voltage%u_en", b->devdir, dir, n);
+        if (access(path, F_OK) != 0)
+            break;
+    }
+    return n;
+}
+
+/* disable every scan element, then enable <dir>_voltageN for the bits of mask */
+static int set_scan_elements(const struct iio_buf *b, const char *dir, unsigned int mask,
+                             char *err, size_t errlen)
+{
+    char scan[200];
     struct dirent *de;
     unsigned int i;
     DIR *d;
     int ret;
 
-    snprintf(dir, sizeof(dir), "%s/scan_elements", s->devdir);
-    d = opendir(dir);
+    snprintf(scan, sizeof(scan), "%s/scan_elements", b->devdir);
+    d = opendir(scan);
     if (!d)
     {
-        snprintf(err, errlen, "cannot open %s/scan_elements: %s", s->devnode, strerror(errno));
+        snprintf(err, errlen, "cannot open %s/scan_elements: %s", b->devnode, strerror(errno));
         return -1;
     }
     while ((de = readdir(d)) != NULL)
@@ -277,58 +384,277 @@ static int set_scan_elements(const struct stream *s, const struct mode_desc *m, 
 
         if (len < 4 || strcmp(de->d_name + len - 3, "_en") != 0)
             continue;
-        snprintf(path, sizeof(path), "%s/%s", dir, de->d_name);
+        snprintf(path, sizeof(path), "%s/%s", scan, de->d_name);
         ret = sysfs_write(path, "0");
         if (ret)
         {
-            snprintf(err, errlen, "cannot clear %s: %s", de->d_name, strerror(-ret));
+            snprintf(err, errlen, "cannot clear %.64s: %s", de->d_name, strerror(-ret));
             closedir(d);
             return -1;
         }
     }
     closedir(d);
 
-    for (i = 0; i < 2 && m->enable[i]; i++)
+    for (i = 0; i < IIO_MAX_ELEMENTS; i++)
     {
-        char path[460];
+        char name[32], path[460];
 
-        snprintf(path, sizeof(path), "%s/%s", dir, m->enable[i]);
+        if (!(mask & (1u << i)))
+            continue;
+        snprintf(name, sizeof(name), "%s_voltage%u_en", dir, i);
+        snprintf(path, sizeof(path), "%s/%s", scan, name);
         ret = sysfs_write(path, "1");
         if (ret)
         {
-            snprintf(err, errlen, "cannot set %s: %s", m->enable[i], strerror(-ret));
+            snprintf(err, errlen, "cannot set %s: %s", name, strerror(-ret));
             return -1;
         }
     }
     return 0;
 }
 
-/* --------------------------------------------------------------- stream */
+/*
+ * Error text for a failed IIO block ioctl. EBUSY means the blocks of the
+ * buffer are claimed (iio_buffer_claim_blocks(): an iqnet stream owns
+ * them) or the buffer is in use/enabled by someone else (iiod or another
+ * libiio client), never a transient condition worth retrying blindly.
+ */
+static void block_ioctl_err(const struct iio_buf *b, const char *what, int e, char *err,
+                            size_t errlen)
+{
+    if (e == EBUSY)
+        snprintf(err, errlen,
+                 "busy: %s on %s: IIO blocks in use (claimed by a running iqnet stream, or "
+                 "iiod/libiio client holding the buffer)",
+                 what, b->devnode);
+    else
+        snprintf(err, errlen, "%s on %s: %s", what, b->devnode, strerror(e));
+}
+
+/*
+ * Open the char device before touching anything else: it is exclusive
+ * (EBUSY while iiod or another libiio user streams), so we never disturb a
+ * running stream of someone else through buffer/enable or the scan
+ * elements. Returns 0 or -errno (err is set).
+ */
+static int iio_buf_open(struct iio_buf *b, char *err, size_t errlen)
+{
+    char path[200], val[64];
+    int ret;
+
+    b->fd = open(b->devnode, O_RDWR | O_CLOEXEC);
+    if (b->fd < 0)
+    {
+        ret = -errno;
+        if (ret == -EBUSY)
+            snprintf(err, errlen,
+                     "busy: %s is in use by another process (iiod/libiio client streaming?)",
+                     b->devnode);
+        else
+            snprintf(err, errlen, "cannot open %s: %s", b->devnode, strerror(-ret));
+        return ret;
+    }
+
+    snprintf(path, sizeof(path), "%s/buffer/enable", b->devdir);
+    if (sysfs_read(path, val, sizeof(val)) == 0 && strcmp(val, "0") != 0)
+    {
+        syslog(LOG_WARNING, "%s: buffer was enabled, disabling", b->devdir);
+        ret = devattr_write(b, "buffer/enable", "0");
+        if (ret)
+        {
+            snprintf(err, errlen, "cannot disable buffer: %s", strerror(-ret));
+            return ret;
+        }
+    }
+    return 0;
+}
+
+/* select the scan elements, allocate the blocks and enqueue all of them */
+static int iio_buf_prepare(struct iio_buf *b, const char *dir, unsigned int mask,
+                           unsigned int blocks, unsigned int block_size, char *err, size_t errlen)
+{
+    struct legacy_block_alloc_req areq;
+    unsigned int i, datum = 2u * (unsigned int)__builtin_popcount(mask);
+    char val[64];
+    int ret;
+
+    if (set_scan_elements(b, dir, mask, err, errlen))
+        return -1;
+
+    /* not used by the block API, but keep it consistent like libiio */
+    snprintf(val, sizeof(val), "%u", block_size / datum);
+    ret = devattr_write(b, "buffer/length", val);
+    if (ret)
+        syslog(LOG_WARNING, "buffer/length=%s: %s", val, strerror(-ret));
+
+    /* drop stale blocks (none expected: release frees them) */
+    if (xioctl(b->fd, IIO_BLOCK_FREE_IOCTL, NULL) < 0)
+    {
+        block_ioctl_err(b, "IIO_BLOCK_FREE_IOCTL", errno, err, errlen);
+        return -1;
+    }
+
+    memset(&areq, 0, sizeof(areq));
+    areq.size = block_size;
+    areq.count = blocks;
+    if (xioctl(b->fd, IIO_BLOCK_ALLOC_IOCTL, &areq) < 0)
+    {
+        if (errno == ENOTTY || errno == ENOSYS || errno == ENODEV)
+            snprintf(err, errlen,
+                     "IIO_BLOCK_ALLOC_IOCTL unsupported (%s): kernel without "
+                     "CONFIG_IIO_DMA_BUF_MMAP_LEGACY?",
+                     strerror(errno));
+        else
+            block_ioctl_err(b, "IIO_BLOCK_ALLOC_IOCTL", errno, err, errlen);
+        return -1;
+    }
+    b->blocks_alloc = 1;
+    if (areq.count < blocks || areq.size != block_size)
+    {
+        snprintf(err, errlen,
+                 "only %u of %u blocks of %u bytes allocated (got size %u; CMA exhausted?)",
+                 areq.count, blocks, block_size, areq.size);
+        return -1;
+    }
+
+    for (i = 0; i < areq.count; i++)
+    {
+        struct legacy_block blk;
+
+        memset(&blk, 0, sizeof(blk));
+        blk.id = areq.id + i;
+        blk.size = block_size;
+        blk.bytes_used = block_size;
+        if (xioctl(b->fd, IIO_BLOCK_ENQUEUE_IOCTL, &blk) < 0)
+        {
+            char what[48];
+
+            snprintf(what, sizeof(what), "IIO_BLOCK_ENQUEUE_IOCTL(%u)", blk.id);
+            block_ioctl_err(b, what, errno, err, errlen);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int iio_buf_enable(struct iio_buf *b, char *err, size_t errlen)
+{
+    int ret = devattr_write(b, "buffer/enable", "1");
+
+    if (ret)
+    {
+        snprintf(err, errlen, "cannot enable buffer: %s", strerror(-ret));
+        return -1;
+    }
+    b->enabled = 1;
+    return 0;
+}
+
+/*
+ * Disable, free and close, whatever of it was set up. The iqnet module must
+ * have given the blocks back; with still_claimed (a detached stream keeps
+ * them) FREE would only fail with EBUSY and is left to the final release.
+ */
+static void iio_buf_release(struct iio_buf *b, int still_claimed)
+{
+    int ret;
+
+    if (b->enabled)
+    {
+        ret = devattr_write(b, "buffer/enable", "0");
+        if (ret)
+            syslog(LOG_ERR, "%s/buffer/enable=0: %s", b->devdir, strerror(-ret));
+        b->enabled = 0;
+    }
+    if (b->blocks_alloc && !still_claimed)
+    {
+        if (xioctl(b->fd, IIO_BLOCK_FREE_IOCTL, NULL) < 0)
+            syslog(LOG_ERR, "IIO_BLOCK_FREE_IOCTL: %s", strerror(errno));
+    }
+    b->blocks_alloc = 0;
+    if (b->fd >= 0)
+    {
+        /* release also frees the blocks in the kernel */
+        close(b->fd);
+        b->fd = -1;
+    }
+}
+
+/* -------------------------------------------------------- iqnet module */
+
+static int iqnet_open(char *err, size_t errlen)
+{
+    int fd = open(IQNET_DEV, O_RDWR | O_CLOEXEC);
+
+    if (fd < 0)
+    {
+        if (errno == ENOENT || errno == ENXIO || errno == ENODEV)
+            snprintf(err, errlen, "cannot open %s: %s (iqnet module not loaded?)", IQNET_DEV,
+                     strerror(errno));
+        else
+            snprintf(err, errlen, "cannot open %s: %s", IQNET_DEV, strerror(errno));
+    }
+    return fd;
+}
+
+/*
+ * START ioctl of a PL path. While the next-hop MAC is unresolved the module
+ * returns EAGAIN and has a neighbour probe running. Returns 0 or the errno.
+ */
+static int pl_start_ioctl(int fd, unsigned long req, void *arg)
+{
+    unsigned int tries;
+
+    for (tries = 1;; tries++)
+    {
+        if (xioctl(fd, req, arg) == 0)
+            return 0;
+        if (errno != EAGAIN || tries >= PL_START_TRIES)
+            return errno;
+        sleep_ms(PL_START_RETRY_MS);
+    }
+}
+
+/* error text for the errors both PL START ioctls share */
+static void pl_start_err(const char *what, int e, struct in_addr host, char *err, size_t errlen)
+{
+    char ha[INET_ADDRSTRLEN];
+
+    inet_ntop(AF_INET, &host, ha, sizeof(ha));
+    switch (e)
+    {
+        case EAGAIN:
+            snprintf(err, errlen, "cannot resolve MAC of %s", ha);
+            break;
+        case ENODEV:
+            snprintf(err, errlen, "no PL streamer in the loaded bitstream");
+            break;
+        case ENETDOWN:
+            snprintf(err, errlen, "link is not 1000/full");
+            break;
+        case ENETUNREACH:
+            snprintf(err, errlen, "route to %s is not via the PL-attached interface", ha);
+            break;
+        case ENOTTY:
+            snprintf(err, errlen, "iqnet module without %s (too old?)", what);
+            break;
+        case EIO:
+            /* sample or GMII clock not running, see dmesg */
+            snprintf(err, errlen, "PL streamer did not arm");
+            break;
+        default:
+            snprintf(err, errlen, "%s: %s", what, strerror(e));
+            break;
+    }
+}
+
+/* ------------------------------------------------------------ RX stream */
 
 static void stream_init(struct stream *s)
 {
     memset(s, 0, sizeof(*s));
-    s->iio_fd = -1;
     s->iqnet_fd = -1;
-}
-
-static int xioctl(int fd, unsigned long req, void *arg)
-{
-    int ret;
-
-    do
-    {
-        ret = ioctl(fd, req, arg);
-    } while (ret < 0 && errno == EINTR);
-    return ret;
-}
-
-static void sleep_ms(unsigned int ms)
-{
-    struct timespec ts = {.tv_sec = ms / 1000u, .tv_nsec = (long)(ms % 1000u) * 1000000L};
-
-    while (nanosleep(&ts, &ts) < 0 && errno == EINTR)
-        ;
+    iio_buf_init(&s->buf);
 }
 
 static const char *path_name(unsigned int path)
@@ -342,24 +668,6 @@ static const char *path_name(unsigned int path)
         default:
             return "none";
     }
-}
-
-/*
- * Error text for a failed IIO block ioctl. EBUSY means the blocks of the
- * buffer are claimed (iio_buffer_claim_blocks(): an iqnet stream owns
- * them) or the buffer is in use/enabled by someone else (iiod or another
- * libiio client), never a transient condition worth retrying blindly.
- */
-static void block_ioctl_err(const struct stream *s, const char *what, int e, char *err,
-                            size_t errlen)
-{
-    if (e == EBUSY)
-        snprintf(err, errlen,
-                 "busy: %s on %s: IIO blocks in use (claimed by a running iqnet stream, or "
-                 "iiod/libiio client holding the buffer)",
-                 what, s->devnode);
-    else
-        snprintf(err, errlen, "%s on %s: %s", what, s->devnode, strerror(e));
 }
 
 /*
@@ -378,7 +686,7 @@ static void block_ioctl_err(const struct stream *s, const char *what, int e, cha
  */
 static int stream_stop(struct stream *s)
 {
-    int ret, stop_err = 0;
+    int stop_err = 0;
 
     if (s->active)
     {
@@ -401,26 +709,8 @@ static int stream_stop(struct stream *s)
         close(s->iqnet_fd);
         s->iqnet_fd = -1;
     }
-    if (s->buf_enabled)
-    {
-        ret = devattr_write(s, "buffer/enable", "0");
-        if (ret)
-            syslog(LOG_ERR, "%s/buffer/enable=0: %s", s->devdir, strerror(-ret));
-        s->buf_enabled = 0;
-    }
-    /* a detached stream still claims the blocks: FREE would be -EBUSY */
-    if (s->blocks_alloc && !stop_err)
-    {
-        if (xioctl(s->iio_fd, IIO_BLOCK_FREE_IOCTL, NULL) < 0)
-            syslog(LOG_ERR, "IIO_BLOCK_FREE_IOCTL: %s", strerror(errno));
-    }
-    s->blocks_alloc = 0;
-    if (s->iio_fd >= 0)
-    {
-        /* release also frees the blocks in the kernel */
-        close(s->iio_fd);
-        s->iio_fd = -1;
-    }
+    iio_buf_release(&s->buf, stop_err != 0);
+    s->owner = NULL;
     return stop_err;
 }
 
@@ -435,13 +725,9 @@ static int stream_stats(const struct stream *s, struct iqnet_stats2 *st, char *e
 
     if (fd < 0)
     {
-        fd = open(IQNET_DEV, O_RDWR | O_CLOEXEC);
+        fd = iqnet_open(err, errlen);
         if (fd < 0)
-        {
-            snprintf(err, errlen, "cannot open %s: %s%s", IQNET_DEV, strerror(errno),
-                     errno == ENOENT ? " (iqnet module not loaded?)" : "");
             return -1;
-        }
     }
     memset(st, 0, sizeof(*st));
     if (xioctl(fd, IQNET_IOC_STATS2, st) < 0)
@@ -497,7 +783,7 @@ static void iqnet_busy_err(const struct stream *s, char *err, size_t errlen)
         snprintf(err, errlen,
                  "busy: IIO blocks of %s are already claimed (iiod/libiio client or stale "
                  "iqnet user?)",
-                 s->devnode);
+                 s->buf.devnode);
 }
 
 static int stream_kernel_start(struct stream *s, char *err, size_t errlen)
@@ -506,7 +792,7 @@ static int stream_kernel_start(struct stream *s, char *err, size_t errlen)
     struct iqnet_start st;
 
     memset(&st, 0, sizeof(st));
-    st.buffer_fd = s->iio_fd;
+    st.buffer_fd = s->buf.fd;
     st.dst_addr = s->dst.s_addr;
     st.dst_port = htons((uint16_t)rq->udp_port);
     st.payload_len = (uint16_t)rq->payload;
@@ -534,183 +820,70 @@ static int stream_pl_start(struct stream *s, char *err, size_t errlen)
 {
     const struct start_req *rq = &s->req;
     struct iqnet_pl_start st;
-    char da[INET_ADDRSTRLEN];
-    unsigned int tries;
     int e;
 
-    inet_ntop(AF_INET, &s->dst, da, sizeof(da));
     memset(&st, 0, sizeof(st));
-    st.buffer_fd = s->iio_fd;
+    st.buffer_fd = s->buf.fd;
     st.dst_addr = s->dst.s_addr;
     st.dst_port = htons((uint16_t)rq->udp_port);
     st.payload_len = (uint16_t)rq->payload;
+    /* 0 = none: a module without this field wants it to be zero */
+    st.decim = rq->decim > 1 ? rq->decim : 0;
     /* st.flags and st.reserved[] stay zero (memset) */
-    for (tries = 1;; tries++)
-    {
-        if (xioctl(s->iqnet_fd, IQNET_IOC_PL_START, &st) == 0)
-            return 0;
-        e = errno;
-        if (e != EAGAIN || tries >= PL_START_TRIES)
-            break;
-        /* the module started a neighbour probe for the next hop */
-        sleep_ms(PL_START_RETRY_MS);
-    }
-
-    switch (e)
-    {
-        case EAGAIN:
-            snprintf(err, errlen, "cannot resolve MAC of %s", da);
-            break;
-        case ENODEV:
-            snprintf(err, errlen, "no PL streamer in the loaded bitstream");
-            break;
-        case ENETDOWN:
-            snprintf(err, errlen, "link is not 1000/full");
-            break;
-        case ENETUNREACH:
-            snprintf(err, errlen, "route to %s is not via the PL-attached interface", da);
-            break;
-        case EBUSY:
-            iqnet_busy_err(s, err, errlen);
-            break;
-        case ENOTTY:
-            snprintf(err, errlen, "iqnet module without IQNET_IOC_PL_START (too old?)");
-            break;
-        case EIO:
-            /* ADC or GMII clock not running, see dmesg */
-            snprintf(err, errlen, "PL streamer did not arm");
-            break;
-        default:
-            snprintf(err, errlen, "IQNET_IOC_PL_START: %s", strerror(e));
-            break;
-    }
+    e = pl_start_ioctl(s->iqnet_fd, IQNET_IOC_PL_START, &st);
+    if (e == 0)
+        return 0;
+    if (e == EBUSY)
+        iqnet_busy_err(s, err, errlen);
+    else if (e == EOPNOTSUPP || (e == EINVAL && st.decim))
+        snprintf(err, errlen, "no decimation by %u in the loaded bitstream or iqnet module",
+                 rq->decim);
+    else
+        pl_start_err("IQNET_IOC_PL_START", e, s->dst, err, errlen);
     return -1;
 }
 
 static int stream_start(struct stream *s, const struct start_req *rq, struct in_addr dst,
                         struct in_addr src, char *err, size_t errlen)
 {
-    struct legacy_block_alloc_req areq;
-    char path[200];
-    char val[64];
-    unsigned int i;
-    int dev, ret;
+    unsigned int mask = 0;
+    int ret;
 
     stream_init(s);
     s->req = *rq;
     s->dst = dst;
     s->src = src;
 
-    dev = find_rx_device();
-    if (dev < 0)
-    {
-        snprintf(err, errlen, "IIO device %s not found: %s", IIO_RX_NAME, strerror(-dev));
-        syslog(LOG_ERR, "START failed: %s", err);
-        return -1;
-    }
-    snprintf(s->devdir, sizeof(s->devdir), IIO_SYSFS_DIR "/iio:device%d", dev);
-    snprintf(s->devnode, sizeof(s->devnode), "/dev/iio:device%d", dev);
-
-    /*
-     * Open the char device first: it is exclusive (EBUSY while iiod or
-     * another libiio user streams), so we never disturb a running stream
-     * of someone else by touching buffer/enable or the scan elements.
-     */
-    s->iio_fd = open(s->devnode, O_RDWR | O_CLOEXEC);
-    if (s->iio_fd < 0)
-    {
-        int e = errno;
-
-        if (e == EBUSY && iqnet_draining())
-            snprintf(err, errlen, "busy: previous iqnet stream still draining (see dmesg)");
-        else if (e == EBUSY)
-            snprintf(err, errlen,
-                     "busy: %s is in use by another process (iiod/libiio client streaming?)",
-                     s->devnode);
-        else
-            snprintf(err, errlen, "cannot open %s: %s", s->devnode, strerror(e));
-        goto fail;
-    }
-
-    snprintf(path, sizeof(path), "%s/buffer/enable", s->devdir);
-    if (sysfs_read(path, val, sizeof(val)) == 0 && strcmp(val, "0") != 0)
-    {
-        syslog(LOG_WARNING, "%s: buffer was enabled, disabling", s->devdir);
-        ret = devattr_write(s, "buffer/enable", "0");
-        if (ret)
-        {
-            snprintf(err, errlen, "cannot disable buffer: %s", strerror(-ret));
-            goto fail;
-        }
-    }
-
-    if (set_scan_elements(s, rq->mode, err, errlen))
-        goto fail;
-
-    /* not used by the block API, but keep it consistent like libiio */
-    snprintf(val, sizeof(val), "%u", rq->block_size / rq->mode->bytes_per_datum);
-    ret = devattr_write(s, "buffer/length", val);
+    ret = iio_buf_locate(&s->buf, IIO_RX_NAME);
     if (ret)
-        syslog(LOG_WARNING, "buffer/length=%s: %s", val, strerror(-ret));
-
-    /* drop stale blocks (none expected: release frees them) */
-    if (xioctl(s->iio_fd, IIO_BLOCK_FREE_IOCTL, NULL) < 0)
     {
-        block_ioctl_err(s, "IIO_BLOCK_FREE_IOCTL", errno, err, errlen);
+        snprintf(err, errlen, "IIO device %s not found: %s", IIO_RX_NAME, strerror(-ret));
+        goto fail;
+    }
+    if ((rq->channels & 2) && scan_elements_n(&s->buf, "in") < 4)
+    {
+        snprintf(err, errlen, "no second RX channel (AD9361 in 1R1T mode?)");
         goto fail;
     }
 
-    memset(&areq, 0, sizeof(areq));
-    areq.size = rq->block_size;
-    areq.count = rq->blocks;
-    if (xioctl(s->iio_fd, IIO_BLOCK_ALLOC_IOCTL, &areq) < 0)
+    ret = iio_buf_open(&s->buf, err, errlen);
+    if (ret)
     {
-        if (errno == ENOTTY || errno == ENOSYS || errno == ENODEV)
-            snprintf(err, errlen,
-                     "IIO_BLOCK_ALLOC_IOCTL unsupported (%s): kernel without "
-                     "CONFIG_IIO_DMA_BUF_MMAP_LEGACY?",
-                     strerror(errno));
-        else
-            block_ioctl_err(s, "IIO_BLOCK_ALLOC_IOCTL", errno, err, errlen);
-        goto fail;
-    }
-    s->blocks_alloc = 1;
-    if (areq.count < rq->blocks || areq.size != rq->block_size)
-    {
-        snprintf(err, errlen,
-                 "only %u of %u blocks of %u bytes allocated (got size %u; CMA exhausted?)",
-                 areq.count, rq->blocks, rq->block_size, areq.size);
+        if (ret == -EBUSY && s->buf.fd < 0 && iqnet_draining())
+            snprintf(err, errlen, "busy: previous iqnet stream still draining (see dmesg)");
         goto fail;
     }
 
-    for (i = 0; i < areq.count; i++)
-    {
-        struct legacy_block b;
+    if (rq->channels & 1)
+        mask |= rq->mode->rx_elements;
+    if (rq->channels & 2)
+        mask |= rq->mode->rx_elements << 2;
+    if (iio_buf_prepare(&s->buf, "in", mask, rq->blocks, rq->block_size, err, errlen))
+        goto fail;
 
-        memset(&b, 0, sizeof(b));
-        b.id = areq.id + i;
-        b.size = rq->block_size;
-        b.bytes_used = rq->block_size;
-        if (xioctl(s->iio_fd, IIO_BLOCK_ENQUEUE_IOCTL, &b) < 0)
-        {
-            char what[48];
-
-            snprintf(what, sizeof(what), "IIO_BLOCK_ENQUEUE_IOCTL(%u)", b.id);
-            block_ioctl_err(s, what, errno, err, errlen);
-            goto fail;
-        }
-    }
-
-    s->iqnet_fd = open(IQNET_DEV, O_RDWR | O_CLOEXEC);
+    s->iqnet_fd = iqnet_open(err, errlen);
     if (s->iqnet_fd < 0)
-    {
-        if (errno == ENOENT || errno == ENXIO || errno == ENODEV)
-            snprintf(err, errlen, "cannot open %s: %s (iqnet module not loaded?)", IQNET_DEV,
-                     strerror(errno));
-        else
-            snprintf(err, errlen, "cannot open %s: %s", IQNET_DEV, strerror(errno));
         goto fail;
-    }
 
     if (rq->path == IQNET_PATH_PL)
         ret = stream_pl_start(s, err, errlen);
@@ -724,13 +897,8 @@ static int stream_start(struct stream *s, const struct start_req *rq, struct in_
      * Enable only now: no DMA block completes before the module owns them,
      * and the PL streamer is armed before the first word of a CS12 burst.
      */
-    ret = devattr_write(s, "buffer/enable", "1");
-    if (ret)
-    {
-        snprintf(err, errlen, "cannot enable buffer: %s", strerror(-ret));
+    if (iio_buf_enable(&s->buf, err, errlen))
         goto fail;
-    }
-    s->buf_enabled = 1;
 
     {
         char sa[INET_ADDRSTRLEN], da[INET_ADDRSTRLEN];
@@ -738,14 +906,17 @@ static int stream_start(struct stream *s, const struct start_req *rq, struct in_
         inet_ntop(AF_INET, &src, sa, sizeof(sa));
         inet_ntop(AF_INET, &dst, da, sizeof(da));
         if (rq->path == IQNET_PATH_PL)
-            syslog(LOG_INFO, "streaming %s from %s via the PL streamer -> %s:%u: payload %u",
-                   rq->mode->name, s->devnode, da, rq->udp_port, rq->payload);
+            syslog(LOG_INFO,
+                   "streaming %s from %s via the PL streamer -> %s:%u: channels 0x%x, "
+                   "decimation %u, payload %u",
+                   rq->mode->name, s->buf.devnode, da, rq->udp_port, rq->channels, rq->decim,
+                   rq->payload);
         else
             syslog(LOG_INFO,
-                   "streaming %s from %s, %s -> %s:%u: %u blocks x %u B, payload %u, gso %u, "
-                   "flags 0x%x",
-                   rq->mode->name, s->devnode, sa, da, rq->udp_port, rq->blocks, rq->block_size,
-                   rq->payload, rq->gso, g_iqnet_flags);
+                   "streaming %s from %s, %s -> %s:%u: channels 0x%x, %u blocks x %u B, "
+                   "payload %u, gso %u, flags 0x%x",
+                   rq->mode->name, s->buf.devnode, sa, da, rq->udp_port, rq->channels, rq->blocks,
+                   rq->block_size, rq->payload, rq->gso, g_iqnet_flags);
     }
     return 0;
 
@@ -755,9 +926,238 @@ fail:
     return -1;
 }
 
+/* ------------------------------------------------------------ TX stream */
+
+static void tx_init(struct tx_stream *t)
+{
+    memset(t, 0, sizeof(*t));
+    t->iqnet_fd = -1;
+    iio_buf_init(&t->buf);
+}
+
+/*
+ * Tear down whatever tx_start() set up. Safe on a partial setup. The order
+ * is that of stream_stop(): the module refuses buffer/enable=0 while TX
+ * owns the block. Between TX_STOP and buffer/enable=0 the DAC plays the
+ * block, which the kernel allocated zeroed and nobody wrote to.
+ * Returns 0 or the -errno of IQNET_IOC_PL_TX_STOP.
+ */
+static int tx_stop(struct tx_stream *t)
+{
+    int stop_err = 0;
+
+    if (t->active)
+    {
+        syslog(LOG_INFO, "stopping TX stream from %s:%u", inet_ntoa(t->host), t->req.udp_port);
+        if (xioctl(t->iqnet_fd, IQNET_IOC_PL_TX_STOP, NULL) < 0)
+        {
+            stop_err = -errno;
+            syslog(LOG_ERR, "IQNET_IOC_PL_TX_STOP: %s", strerror(errno));
+        }
+        t->active = 0;
+    }
+    if (t->iqnet_fd >= 0)
+    {
+        close(t->iqnet_fd);
+        t->iqnet_fd = -1;
+    }
+    iio_buf_release(&t->buf, 0);
+    t->owner = NULL;
+    return stop_err;
+}
+
+/* counters of the running TX stream, else of the last one */
+static int tx_stats(const struct tx_stream *t, struct iqnet_pl_tx_stats *st, char *err,
+                    size_t errlen)
+{
+    int fd = t->iqnet_fd, ret = 0;
+
+    if (fd < 0)
+    {
+        fd = iqnet_open(err, errlen);
+        if (fd < 0)
+            return -1;
+    }
+    memset(st, 0, sizeof(*st));
+    if (xioctl(fd, IQNET_IOC_PL_TX_STATS, st) < 0)
+    {
+        if (errno == EOPNOTSUPP || errno == ENODEV)
+            snprintf(err, errlen, "the loaded bitstream has no TX from the network");
+        else
+            snprintf(err, errlen, "IQNET_IOC_PL_TX_STATS: %s%s", strerror(errno),
+                     errno == ENOTTY ? " (iqnet module too old?)" : "");
+        ret = -1;
+    }
+    if (fd != t->iqnet_fd)
+        close(fd);
+    return ret;
+}
+
+/* IQNET_IOC_PL_CAPS; fd < 0 opens the device for it. 0 = ok */
+static int pl_caps(int fd, struct iqnet_pl_caps *caps, char *err, size_t errlen)
+{
+    int own_fd = -1, ret = 0;
+
+    if (fd < 0)
+    {
+        own_fd = iqnet_open(err, errlen);
+        if (own_fd < 0)
+            return -1;
+        fd = own_fd;
+    }
+    memset(caps, 0, sizeof(*caps));
+    if (xioctl(fd, IQNET_IOC_PL_CAPS, caps) < 0)
+    {
+        snprintf(err, errlen, "IQNET_IOC_PL_CAPS: %s%s", strerror(errno),
+                 errno == ENOTTY ? " (iqnet module too old?)" : "");
+        ret = -1;
+    }
+    if (own_fd >= 0)
+        close(own_fd);
+    return ret;
+}
+
+static int tx_start(struct tx_stream *t, const struct tx_start_req *rq, struct in_addr host,
+                    char *err, size_t errlen)
+{
+    struct iqnet_pl_tx_start st;
+    struct iqnet_pl_caps caps;
+    unsigned int elements;
+    char ha[INET_ADDRSTRLEN];
+    int ret;
+
+    tx_init(t);
+    t->req = *rq;
+    t->host = host;
+
+    t->iqnet_fd = iqnet_open(err, errlen);
+    if (t->iqnet_fd < 0)
+        goto fail;
+    /* refuse what cannot work before the DAC is touched */
+    if (pl_caps(t->iqnet_fd, &caps, err, errlen))
+        goto fail;
+    if (!caps.tx)
+    {
+        snprintf(err, errlen, "the loaded bitstream has no TX from the network");
+        goto fail;
+    }
+    if (rq->interp > caps.max_interp || (rq->channels != 1 && caps.channels < 2))
+    {
+        snprintf(err, errlen, "the loaded bitstream has at most %u TX channels, interpolation %u",
+                 caps.channels, caps.max_interp);
+        goto fail;
+    }
+    if (rq->start_level > caps.tx_fifo_bytes)
+    {
+        snprintf(err, errlen, "bad start_level (0..%u)", caps.tx_fifo_bytes);
+        goto fail;
+    }
+    t->fifo_bytes = caps.tx_fifo_bytes;
+
+    ret = iio_buf_locate(&t->buf, IIO_TX_NAME);
+    if (ret)
+    {
+        snprintf(err, errlen, "IIO device %s not found: %s", IIO_TX_NAME, strerror(-ret));
+        goto fail;
+    }
+    elements = scan_elements_n(&t->buf, "out");
+    if (elements < 2 || ((rq->channels & 2) && elements < 4))
+    {
+        snprintf(err, errlen, "no such TX channel (AD9361 in 1R1T mode?)");
+        goto fail;
+    }
+    if (iio_buf_open(&t->buf, err, errlen))
+        goto fail;
+    /*
+     * All elements, whatever channels= says: a channel that is not selected
+     * here keeps playing the DDS of the DAC core, while the PL feeds zeros
+     * to the ones it was not asked to transmit on.
+     */
+    if (iio_buf_prepare(&t->buf, "out", (1u << elements) - 1u, 1, PL_BLOCK_SIZE, err, errlen))
+        goto fail;
+
+    memset(&st, 0, sizeof(st));
+    st.buffer_fd = t->buf.fd;
+    st.host_addr = host.s_addr;
+    st.host_port = htons((uint16_t)rq->udp_port);
+    st.local_port = htons(IQNET_PL_TX_PORT);
+    st.format = rq->mode->tx_format;
+    st.channels = rq->channels;
+    st.interp = rq->interp;
+    st.start_level = rq->start_level;
+    st.status_period_us = rq->status_us;
+    /* st.flags and st.reserved[] stay zero (memset) */
+    ret = pl_start_ioctl(t->iqnet_fd, IQNET_IOC_PL_TX_START, &st);
+    if (ret)
+    {
+        if (ret == EBUSY)
+            snprintf(
+                err, errlen,
+                "busy: TX already running (another iqnetd?) or the IIO blocks of %s are claimed",
+                t->buf.devnode);
+        else if (ret == EOPNOTSUPP)
+            snprintf(err, errlen, "channels or interpolation not supported by the bitstream");
+        else
+            pl_start_err("IQNET_IOC_PL_TX_START", ret, host, err, errlen);
+        goto fail;
+    }
+    t->active = 1;
+
+    /* only now: this connects the DAC to the PL path, which plays zeros so far */
+    if (iio_buf_enable(&t->buf, err, errlen))
+        goto fail;
+
+    inet_ntop(AF_INET, &host, ha, sizeof(ha));
+    syslog(LOG_INFO, "transmitting %s from %s:%u to %s: channels 0x%x, interpolation %u",
+           rq->mode->name, ha, rq->udp_port, t->buf.devnode, rq->channels, rq->interp);
+    return 0;
+
+fail:
+    syslog(LOG_ERR, "TXSTART failed: %s", err);
+    tx_stop(t);
+    return -1;
+}
+
+/* what the board can do, as the reply to CAPS */
+static void caps_line(const struct server *srv, char *buf, size_t len)
+{
+    struct iqnet_pl_caps caps;
+    struct iqnet_stats2 st2;
+    struct iio_buf dev;
+    char err[ERR_LEN];
+    unsigned int channels;
+
+    if (pl_caps(srv->rx.iqnet_fd, &caps, err, sizeof(err)))
+    {
+        /* an older module, or none: at most the plain RX streamer */
+        memset(&caps, 0, sizeof(caps));
+        caps.present = stream_stats(&srv->rx, &st2, err, sizeof(err)) == 0 ? st2.pl_present : 0;
+        caps.max_decim = 1;
+        caps.max_interp = 1;
+        caps.channels = 2;
+    }
+
+    /* the AD9361 in 1R1T has one channel, whatever the bitstream can do */
+    channels = caps.present ? caps.channels : 2;
+    iio_buf_init(&dev);
+    if (iio_buf_locate(&dev, IIO_RX_NAME) != 0 || scan_elements_n(&dev, "in") < 4)
+        channels = 1;
+    if (caps.tx && (iio_buf_locate(&dev, IIO_TX_NAME) != 0 || scan_elements_n(&dev, "out") < 4))
+        channels = 1;
+    snprintf(buf, len, "CAPS pl=%u tx=%u decim=%u interp=%u channels=%u", caps.present ? 1u : 0u,
+             caps.tx ? 1u : 0u, caps.max_decim, caps.max_interp, channels);
+}
+
 /* ------------------------------------------------------------- protocol */
 
-static void reply(int fd, const char *fmt, ...)
+static void reply(struct client *c, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+
+/*
+ * Never blocks: the other connections share this loop. A client that has
+ * let a whole socket buffer of replies pile up is dropped, a missing or
+ * half-sent line would only confuse it.
+ */
+static void reply(struct client *c, const char *fmt, ...)
 {
     char buf[512];
     const char *p = buf;
@@ -765,6 +1165,8 @@ static void reply(int fd, const char *fmt, ...)
     size_t len;
     int n;
 
+    if (c->broken)
+        return;
     va_start(ap, fmt);
     n = vsnprintf(buf, sizeof(buf) - 1, fmt, ap);
     va_end(ap);
@@ -776,16 +1178,13 @@ static void reply(int fd, const char *fmt, ...)
 
     while (len > 0)
     {
-        ssize_t w = send(fd, p, len, MSG_NOSIGNAL);
+        ssize_t w = send(c->fd, p, len, MSG_NOSIGNAL | MSG_DONTWAIT);
 
         if (w < 0)
         {
-            if (errno == EINTR && !g_quit)
+            if (errno == EINTR)
                 continue;
-            /*
-             * Peer gone, or not reading (EAGAIN after SO_SNDTIMEO):
-             * drop the reply, the next recv()/poll() reports it.
-             */
+            c->broken = 1;
             return;
         }
         p += w;
@@ -808,58 +1207,96 @@ static int parse_uint(const char *str, unsigned int min, unsigned int max, unsig
     return 0;
 }
 
-/*
- * START <udp_port> <mode> [path=kernel|pl] [payload=] [blocks=] [block_size=] [gso=]
- * blocks/block_size/gso are kernel-path options; path=pl uses one
- * PL_BLOCK_SIZE block that is never filled.
- */
-static int parse_start(char *args, struct start_req *rq, char *err, size_t errlen)
+/* decimation or interpolation factor of the PL: 1, 2, 4 or 8 */
+static int parse_factor(const char *str, unsigned int *out)
 {
-    const char *kernel_opt = NULL; /* first kernel-only option given */
-    char *save = NULL, *tok;
-    int block_size_set = 0;
-    unsigned int i, payload_max;
+    unsigned int v;
 
-    memset(rq, 0, sizeof(*rq));
-    rq->path = IQNET_PATH_KERNEL;
-    rq->payload = IQNET_DEFAULT_PAYLOAD;
-    rq->blocks = IQNET_DEFAULT_BLOCKS;
-    rq->block_size = IQNET_DEFAULT_BLOCK_SIZE;
-    rq->gso = 0;
+    if (parse_uint(str, 1, PL_MAX_FACTOR, &v) || (v & (v - 1)))
+        return -1;
+    *out = v;
+    return 0;
+}
 
-    tok = strtok_r(args, " \t", &save);
-    if (parse_uint(tok, 1, 65535, &rq->udp_port))
+/* the "<udp_port> <mode>" both START commands begin with */
+static int parse_port_mode(char *args, char **save, unsigned int *port,
+                           const struct mode_desc **mode, char *err, size_t errlen)
+{
+    unsigned int i;
+    char *tok;
+
+    tok = strtok_r(args, " \t", save);
+    if (parse_uint(tok, 1, 65535, port))
     {
         snprintf(err, errlen, "bad or missing udp_port");
         return -1;
     }
-    tok = strtok_r(NULL, " \t", &save);
+    tok = strtok_r(NULL, " \t", save);
     if (!tok)
     {
         snprintf(err, errlen, "missing mode (cs12|cs8|cs16)");
         return -1;
     }
+    *mode = NULL;
     for (i = 0; i < sizeof(modes) / sizeof(modes[0]); i++)
         if (strcasecmp(tok, modes[i].name) == 0)
-            rq->mode = &modes[i];
-    if (!rq->mode)
+            *mode = &modes[i];
+    if (!*mode)
     {
         snprintf(err, errlen, "bad mode '%s' (cs12|cs8|cs16)", tok);
         return -1;
     }
+    return 0;
+}
 
-    while ((tok = strtok_r(NULL, " \t", &save)) != NULL)
+/* next "key=value": 1 = found, 0 = end of line, -1 = error */
+static int next_option(char **save, const char **key, const char **val, char *err, size_t errlen)
+{
+    char *tok = strtok_r(NULL, " \t", save);
+    char *eq;
+
+    if (!tok)
+        return 0;
+    eq = strchr(tok, '=');
+    if (!eq)
     {
-        char *eq = strchr(tok, '=');
-        const char *key = tok, *val;
+        snprintf(err, errlen, "bad option '%s'", tok);
+        return -1;
+    }
+    *eq = '\0';
+    *key = tok;
+    *val = eq + 1;
+    return 1;
+}
 
-        if (!eq)
-        {
-            snprintf(err, errlen, "bad option '%s'", tok);
-            return -1;
-        }
-        *eq = '\0';
-        val = eq + 1;
+/*
+ * START <udp_port> <mode> [path=kernel|pl] [payload=] [channels=] [decim=]
+ *       [blocks=] [block_size=] [gso=]
+ * blocks/block_size/gso are kernel-path options; path=pl uses one
+ * PL_BLOCK_SIZE block that is never filled. decim needs path=pl.
+ */
+static int parse_start(char *args, struct start_req *rq, char *err, size_t errlen)
+{
+    const char *kernel_opt = NULL; /* first kernel-only option given */
+    const char *key, *val;
+    char *save = NULL;
+    int block_size_set = 0, ret;
+    unsigned int payload_max, multiple, datum;
+
+    memset(rq, 0, sizeof(*rq));
+    rq->path = IQNET_PATH_KERNEL;
+    rq->channels = 1;
+    rq->decim = 1;
+    rq->payload = IQNET_DEFAULT_PAYLOAD;
+    rq->blocks = IQNET_DEFAULT_BLOCKS;
+    rq->block_size = IQNET_DEFAULT_BLOCK_SIZE;
+    rq->gso = 0;
+
+    if (parse_port_mode(args, &save, &rq->udp_port, &rq->mode, err, errlen))
+        return -1;
+
+    while ((ret = next_option(&save, &key, &val, err, errlen)) > 0)
+    {
         if (strcmp(key, "path") == 0)
         {
             if (strcasecmp(val, "kernel") == 0)
@@ -874,10 +1311,26 @@ static int parse_start(char *args, struct start_req *rq, char *err, size_t errle
         }
         else if (strcmp(key, "payload") == 0)
         {
-            /* range and multiple of IQNET_BURST are checked once the path is known */
+            /* range and multiple are checked once path and channels are known */
             if (parse_uint(val, 1, IQNET_MAX_PAYLOAD, &rq->payload))
             {
                 snprintf(err, errlen, "bad payload");
+                return -1;
+            }
+        }
+        else if (strcmp(key, "channels") == 0)
+        {
+            if (parse_uint(val, 1, 3, &rq->channels))
+            {
+                snprintf(err, errlen, "bad channels (1|2|3)");
+                return -1;
+            }
+        }
+        else if (strcmp(key, "decim") == 0)
+        {
+            if (parse_factor(val, &rq->decim))
+            {
+                snprintf(err, errlen, "bad decim (1|2|4|8)");
                 return -1;
             }
         }
@@ -918,11 +1371,21 @@ static int parse_start(char *args, struct start_req *rq, char *err, size_t errle
             return -1;
         }
     }
+    if (ret < 0)
+        return -1;
 
+    /* a datagram holds whole CS12 bursts, and those of two channels are interleaved */
+    multiple = IQNET_BURST;
+    if (rq->channels == 3 && rq->mode->tx_format == IQNET_FMT_CS12)
+        multiple = 2 * IQNET_BURST;
     payload_max = rq->path == IQNET_PATH_PL ? IQNET_MAX_PAYLOAD : IQNET_STD_PAYLOAD;
-    if (rq->payload < IQNET_BURST || rq->payload > payload_max || rq->payload % IQNET_BURST)
+    if (rq->payload < multiple || rq->payload > payload_max || rq->payload % multiple)
     {
-        snprintf(err, errlen, "bad payload");
+        if (multiple == IQNET_BURST)
+            snprintf(err, errlen, "bad payload");
+        else
+            snprintf(err, errlen, "bad payload (a multiple of %u, at most %u)", multiple,
+                     payload_max / multiple * multiple);
         return -1;
     }
 
@@ -939,6 +1402,11 @@ static int parse_start(char *args, struct start_req *rq, char *err, size_t errle
         return 0;
     }
 
+    if (rq->decim > 1)
+    {
+        snprintf(err, errlen, "decim= needs path=pl");
+        return -1;
+    }
     /* keep the default block size a whole number of datagrams */
     if (!block_size_set)
         rq->block_size = IQNET_DEFAULT_BLOCK_SIZE / rq->payload * rq->payload;
@@ -948,18 +1416,287 @@ static int parse_start(char *args, struct start_req *rq, char *err, size_t errle
                  rq->payload);
         return -1;
     }
-    if (rq->block_size % rq->mode->bytes_per_datum)
+    datum = 2u * (unsigned int)__builtin_popcount(rq->mode->rx_elements) *
+            (unsigned int)__builtin_popcount(rq->channels);
+    if (rq->block_size % datum)
     {
         snprintf(err, errlen, "block_size %u is not a multiple of %u (sample size)",
-                 rq->block_size, rq->mode->bytes_per_datum);
+                 rq->block_size, datum);
         return -1;
     }
     return 0;
 }
 
-static void handle_line(int cfd, char *line, struct stream *s, struct in_addr peer)
+/* TXSTART <host_udp_port> <mode> [channels=] [interp=] [start_level=] [status_us=] */
+static int parse_tx_start(char *args, struct tx_start_req *rq, char *err, size_t errlen)
 {
+    const char *key, *val;
+    char *save = NULL;
+    int ret;
+
+    memset(rq, 0, sizeof(*rq));
+    rq->channels = 1;
+    rq->interp = 1;
+
+    if (parse_port_mode(args, &save, &rq->udp_port, &rq->mode, err, errlen))
+        return -1;
+
+    while ((ret = next_option(&save, &key, &val, err, errlen)) > 0)
+    {
+        if (strcmp(key, "channels") == 0)
+        {
+            if (parse_uint(val, 1, 3, &rq->channels))
+            {
+                snprintf(err, errlen, "bad channels (1|2|3)");
+                return -1;
+            }
+        }
+        else if (strcmp(key, "interp") == 0)
+        {
+            if (parse_factor(val, &rq->interp))
+            {
+                snprintf(err, errlen, "bad interp (1|2|4|8)");
+                return -1;
+            }
+        }
+        else if (strcmp(key, "start_level") == 0)
+        {
+            /* the upper limit, the FIFO size, is known only to the bitstream */
+            if (parse_uint(val, 0, INT_MAX, &rq->start_level))
+            {
+                snprintf(err, errlen, "bad start_level");
+                return -1;
+            }
+        }
+        else if (strcmp(key, "status_us") == 0)
+        {
+            if (parse_uint(val, IQNET_PL_TX_STATUS_US_MIN, IQNET_PL_TX_STATUS_US_MAX,
+                           &rq->status_us))
+            {
+                snprintf(err, errlen, "bad status_us (%d..%d)", IQNET_PL_TX_STATUS_US_MIN,
+                         IQNET_PL_TX_STATUS_US_MAX);
+                return -1;
+            }
+        }
+        else
+        {
+            snprintf(err, errlen, "unknown option '%s'", key);
+            return -1;
+        }
+    }
+    return ret;
+}
+
+/*
+ * Is the client gone? Non-destructive probe: 0 = orderly EOF, hard
+ * error = reset/unreachable. Pending data or EAGAIN = still alive.
+ * Returns a static description of why it is dead, or NULL if alive.
+ */
+static const char *client_dead(int fd)
+{
+    char ch;
+    ssize_t n;
+
+    do
+    {
+        n = recv(fd, &ch, 1, MSG_PEEK | MSG_DONTWAIT);
+    } while (n < 0 && errno == EINTR);
+    if (n == 0)
+        return "EOF";
+    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)
+        return strerror(errno);
+    return NULL;
+}
+
+/* stop what this client started and drop the connection */
+static void client_close(struct server *srv, struct client *c, const char *why)
+{
+    syslog(LOG_INFO, "client %s disconnected%s%s", inet_ntoa(c->peer), why ? ": " : "",
+           why ? why : "");
+    if (srv->tx.owner == c)
+        tx_stop(&srv->tx);
+    if (srv->rx.owner == c)
+        stream_stop(&srv->rx);
+    close(c->fd);
+    c->fd = -1;
+}
+
+/*
+ * May c start a stream that *owner has now? Yes if there is no owner, or if
+ * it is a connection that died without us having seen its EOF yet (a host
+ * that reconnects right after closing). Otherwise replies ERR busy.
+ */
+static int stream_free(struct server *srv, struct client *c, const struct client *owner,
+                       const char *stop_cmd)
+{
+    struct client *o;
+    const char *why;
+
+    if (!owner)
+        return 1;
+    if (owner == c)
+    {
+        reply(c, "ERR busy: already running (send %s first)", stop_cmd);
+        return 0;
+    }
+    o = &srv->clients[owner - srv->clients];
+    why = client_dead(o->fd);
+    if (why)
+    {
+        client_close(srv, o, why);
+        return 1;
+    }
+    reply(c, "ERR busy: in use by the connection from %s", inet_ntoa(o->peer));
+    return 0;
+}
+
+/* STOP / TXSTOP of a stream that another connection started is refused */
+static int stop_allowed(struct client *c, const struct client *owner)
+{
+    if (!owner || owner == c)
+        return 1;
+    reply(c, "ERR busy: started by the connection from %s", inet_ntoa(owner->peer));
+    return 0;
+}
+
+static void cmd_start(struct server *srv, struct client *c, char *args)
+{
+    struct sockaddr_in la;
+    socklen_t lalen = sizeof(la);
+    struct in_addr src = {0};
+    struct start_req rq;
     char err[ERR_LEN];
+
+    if (!stream_free(srv, c, srv->rx.owner, "STOP"))
+        return;
+    if (parse_start(args, &rq, err, sizeof(err)))
+    {
+        reply(c, "ERR %s", err);
+        return;
+    }
+    /*
+     * Send from the address the host reached us on, so the UDP
+     * stream leaves the same interface as the control link.
+     */
+    memset(&la, 0, sizeof(la));
+    if (getsockname(c->fd, (struct sockaddr *)&la, &lalen) == 0 && la.sin_family == AF_INET)
+        src = la.sin_addr;
+    if (stream_start(&srv->rx, &rq, c->peer, src, err, sizeof(err)))
+    {
+        reply(c, "ERR %s", err);
+        return;
+    }
+    srv->rx.owner = c;
+    /* path=pl has no DMA blocks the host could size its buffers by */
+    reply(c, "OK %u %u", rq.payload, rq.path == IQNET_PATH_PL ? 0u : rq.block_size);
+}
+
+static void cmd_stop(struct server *srv, struct client *c)
+{
+    int ret;
+
+    if (!stop_allowed(c, srv->rx.owner))
+        return;
+    ret = stream_stop(&srv->rx);
+    if (ret == -ETIMEDOUT)
+        reply(c, "ERR stop timed out: stream detached, blocks stay claimed until in-flight "
+                 "skbs drain");
+    else if (ret)
+        reply(c, "ERR stop failed: %s", strerror(-ret));
+    else
+        reply(c, "OK");
+}
+
+static void cmd_stats(struct server *srv, struct client *c)
+{
+    struct iqnet_stats2 st2;
+    struct iqnet_stats *st = &st2.base;
+    char err[ERR_LEN];
+
+    if (stream_stats(&srv->rx, &st2, err, sizeof(err)))
+    {
+        reply(c, "ERR %s", err);
+        return;
+    }
+    if (st2.path == IQNET_PATH_PL)
+    {
+        /* kernel-path counters do not apply to the PL streamer */
+        st->blocks = 0;
+        st->send_errors = 0;
+        st->zc_copied = 0;
+        st->short_blocks = 0;
+        st->copy_batches = 0;
+        st->blocks_inflight = 0;
+    }
+    reply(c,
+          "STATS datagrams=%llu bytes=%llu blocks=%llu send_errors=%llu zc_copied=%llu "
+          "overflows=%llu short_blocks=%llu copy_batches=%llu inflight=%u running=%u "
+          "path=%s linux_frames=%llu linux_drops=%llu fifo_hwm=%llu",
+          (unsigned long long)st->datagrams, (unsigned long long)st->bytes,
+          (unsigned long long)st->blocks, (unsigned long long)st->send_errors,
+          (unsigned long long)st->zc_copied, (unsigned long long)st->overflows,
+          (unsigned long long)st->short_blocks, (unsigned long long)st->copy_batches,
+          (unsigned int)st->blocks_inflight, st->running ? 1u : 0u, path_name(st2.path),
+          (unsigned long long)st2.linux_frames, (unsigned long long)st2.linux_drops,
+          (unsigned long long)st2.fifo_hwm_bytes);
+}
+
+static void cmd_tx_start(struct server *srv, struct client *c, char *args)
+{
+    struct tx_start_req rq;
+    char err[ERR_LEN];
+    unsigned int max_payload = IQNET_MAX_PAYLOAD;
+
+    if (!stream_free(srv, c, srv->tx.owner, "TXSTOP"))
+        return;
+    if (parse_tx_start(args, &rq, err, sizeof(err)) ||
+        tx_start(&srv->tx, &rq, c->peer, err, sizeof(err)))
+    {
+        reply(c, "ERR %s", err);
+        return;
+    }
+    srv->tx.owner = c;
+    if (rq.channels == 3 && rq.mode->tx_format == IQNET_FMT_CS12)
+        max_payload = IQNET_MAX_PAYLOAD_CS12_2CH;
+    reply(c, "OK %u %u %u", IQNET_PL_TX_PORT, srv->tx.fifo_bytes, max_payload);
+}
+
+static void cmd_tx_stop(struct server *srv, struct client *c)
+{
+    int ret;
+
+    if (!stop_allowed(c, srv->tx.owner))
+        return;
+    ret = tx_stop(&srv->tx);
+    if (ret)
+        reply(c, "ERR stop failed: %s", strerror(-ret));
+    else
+        reply(c, "OK");
+}
+
+static void cmd_tx_stats(struct server *srv, struct client *c)
+{
+    struct iqnet_pl_tx_stats st;
+    char err[ERR_LEN];
+
+    if (tx_stats(&srv->tx, &st, err, sizeof(err)))
+    {
+        reply(c, "ERR %s", err);
+        return;
+    }
+    reply(c,
+          "TXSTATS datagrams=%llu bytes=%llu consumed=%llu received=%llu underflows=%u "
+          "underflow_samples=%llu gaps=%u late=%u drops=%u bad=%u fill=%u fifo_bytes=%u "
+          "running=%u",
+          (unsigned long long)st.datagrams, (unsigned long long)st.bytes,
+          (unsigned long long)st.consumed, (unsigned long long)st.received, st.underflows,
+          (unsigned long long)st.underflow_samples, st.gaps, st.late, st.drops, st.bad, st.fill,
+          st.fifo_bytes, st.running ? 1u : 0u);
+}
+
+static void handle_line(struct server *srv, struct client *c, char *line)
+{
+    char caps[96];
     char *cmd, *args;
 
     while (*line == ' ' || *line == '\t')
@@ -972,85 +1709,24 @@ static void handle_line(int cfd, char *line, struct stream *s, struct in_addr pe
         *args++ = '\0';
 
     if (strcasecmp(cmd, "START") == 0)
-    {
-        struct sockaddr_in la;
-        socklen_t lalen = sizeof(la);
-        struct in_addr src = {0};
-        struct start_req rq;
-
-        if (s->active)
-        {
-            reply(cfd, "ERR busy: already running (send STOP first)");
-            return;
-        }
-        if (parse_start(args, &rq, err, sizeof(err)))
-        {
-            reply(cfd, "ERR %s", err);
-            return;
-        }
-        /*
-         * Send from the address the host reached us on, so the UDP
-         * stream leaves the same interface as the control link.
-         */
-        memset(&la, 0, sizeof(la));
-        if (getsockname(cfd, (struct sockaddr *)&la, &lalen) == 0 && la.sin_family == AF_INET)
-            src = la.sin_addr;
-        if (stream_start(s, &rq, peer, src, err, sizeof(err)))
-        {
-            reply(cfd, "ERR %s", err);
-            return;
-        }
-        /* path=pl has no DMA blocks the host could size its buffers by */
-        reply(cfd, "OK %u %u", rq.payload, rq.path == IQNET_PATH_PL ? 0u : rq.block_size);
-    }
+        cmd_start(srv, c, args);
     else if (strcasecmp(cmd, "STOP") == 0)
-    {
-        int ret = stream_stop(s);
-
-        if (ret == -ETIMEDOUT)
-            reply(cfd, "ERR stop timed out: stream detached, blocks stay claimed until in-flight "
-                       "skbs drain");
-        else if (ret)
-            reply(cfd, "ERR stop failed: %s", strerror(-ret));
-        else
-            reply(cfd, "OK");
-    }
+        cmd_stop(srv, c);
     else if (strcasecmp(cmd, "STATS") == 0)
+        cmd_stats(srv, c);
+    else if (strcasecmp(cmd, "TXSTART") == 0)
+        cmd_tx_start(srv, c, args);
+    else if (strcasecmp(cmd, "TXSTOP") == 0)
+        cmd_tx_stop(srv, c);
+    else if (strcasecmp(cmd, "TXSTATS") == 0)
+        cmd_tx_stats(srv, c);
+    else if (strcasecmp(cmd, "CAPS") == 0)
     {
-        struct iqnet_stats2 st2;
-        struct iqnet_stats *st = &st2.base;
-
-        if (stream_stats(s, &st2, err, sizeof(err)))
-        {
-            reply(cfd, "ERR %s", err);
-            return;
-        }
-        if (st2.path == IQNET_PATH_PL)
-        {
-            /* kernel-path counters do not apply to the PL streamer */
-            st->blocks = 0;
-            st->send_errors = 0;
-            st->zc_copied = 0;
-            st->short_blocks = 0;
-            st->copy_batches = 0;
-            st->blocks_inflight = 0;
-        }
-        reply(cfd,
-              "STATS datagrams=%llu bytes=%llu blocks=%llu send_errors=%llu zc_copied=%llu "
-              "overflows=%llu short_blocks=%llu copy_batches=%llu inflight=%u running=%u "
-              "path=%s linux_frames=%llu linux_drops=%llu fifo_hwm=%llu",
-              (unsigned long long)st->datagrams, (unsigned long long)st->bytes,
-              (unsigned long long)st->blocks, (unsigned long long)st->send_errors,
-              (unsigned long long)st->zc_copied, (unsigned long long)st->overflows,
-              (unsigned long long)st->short_blocks, (unsigned long long)st->copy_batches,
-              (unsigned int)st->blocks_inflight, st->running ? 1u : 0u, path_name(st2.path),
-              (unsigned long long)st2.linux_frames, (unsigned long long)st2.linux_drops,
-              (unsigned long long)st2.fifo_hwm_bytes);
+        caps_line(srv, caps, sizeof(caps));
+        reply(c, "%s", caps);
     }
     else
-    {
-        reply(cfd, "ERR unknown command '%.32s'", cmd);
-    }
+        reply(c, "ERR unknown command '%.32s'", cmd);
 }
 
 /* ---------------------------------------------------------------- main */
@@ -1090,7 +1766,6 @@ static void tune_client(int fd)
 {
     int one = 1, idle = 5, intvl = 2, cnt = 3;
     unsigned int user_timeout = 11000; /* ms */
-    struct timeval sndtimeo = {.tv_sec = 2};
 
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     /*
@@ -1103,22 +1778,10 @@ static void tune_client(int fd)
     setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
     setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
     setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &user_timeout, sizeof(user_timeout));
-    /* a client that stops reading replies must not block the daemon */
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sndtimeo, sizeof(sndtimeo));
-}
-
-/* stop the client's stream and drop the connection */
-static void client_close(struct client *c, struct stream *s, const char *why)
-{
-    syslog(LOG_INFO, "client %s disconnected%s%s", inet_ntoa(c->peer), why ? ": " : "",
-           why ? why : "");
-    stream_stop(s);
-    close(c->fd);
-    c->fd = -1;
 }
 
 /* read and process whatever the client sent; closes it on EOF/error */
-static void client_read(struct client *c, struct stream *s)
+static void client_read(struct server *srv, struct client *c)
 {
     char buf[512];
     ssize_t n;
@@ -1128,10 +1791,10 @@ static void client_read(struct client *c, struct stream *s)
         return;
     if (n <= 0)
     {
-        client_close(c, s, n < 0 ? strerror(errno) : NULL);
+        client_close(srv, c, n < 0 ? strerror(errno) : NULL);
         return;
     }
-    for (ssize_t i = 0; i < n && c->fd >= 0; i++)
+    for (ssize_t i = 0; i < n && !c->broken; i++)
     {
         char ch = buf[i];
 
@@ -1139,14 +1802,14 @@ static void client_read(struct client *c, struct stream *s)
         {
             if (c->line_overflow)
             {
-                reply(c->fd, "ERR line too long");
+                reply(c, "ERR line too long");
             }
             else
             {
                 if (c->line_len && c->line[c->line_len - 1] == '\r')
                     c->line_len--;
                 c->line[c->line_len] = '\0';
-                handle_line(c->fd, c->line, s, c->peer);
+                handle_line(srv, c, c->line);
             }
             c->line_len = 0;
             c->line_overflow = 0;
@@ -1160,33 +1823,36 @@ static void client_read(struct client *c, struct stream *s)
             c->line_overflow = 1;
         }
     }
+    if (c->broken)
+        client_close(srv, c, "cannot send replies");
 }
 
-/*
- * Is the current client gone? Non-destructive probe: 0 = orderly EOF,
- * hard error = reset/unreachable. Pending data or EAGAIN = still alive.
- * Returns a static description of why it is dead, or NULL if alive.
- */
-static const char *client_dead(int fd)
+/* a free slot, if need be that of a connection that has died; NULL = none */
+static struct client *client_slot(struct server *srv)
 {
-    char ch;
-    ssize_t n;
+    unsigned int i;
 
-    do
+    for (i = 0; i < MAX_CLIENTS; i++)
+        if (srv->clients[i].fd < 0)
+            return &srv->clients[i];
+    for (i = 0; i < MAX_CLIENTS; i++)
     {
-        n = recv(fd, &ch, 1, MSG_PEEK | MSG_DONTWAIT);
-    } while (n < 0 && errno == EINTR);
-    if (n == 0)
-        return "EOF";
-    if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK)
-        return strerror(errno);
+        const char *why = client_dead(srv->clients[i].fd);
+
+        if (why)
+        {
+            client_close(srv, &srv->clients[i], why);
+            return &srv->clients[i];
+        }
+    }
     return NULL;
 }
 
-static void client_accept(int lfd, struct client *c, struct stream *s)
+static void client_accept(struct server *srv, int lfd)
 {
     struct sockaddr_in ca;
     socklen_t calen = sizeof(ca);
+    struct client tmp, *c;
     int nfd;
 
     nfd = accept4(lfd, (struct sockaddr *)&ca, &calen, SOCK_CLOEXEC);
@@ -1196,35 +1862,72 @@ static void client_accept(int lfd, struct client *c, struct stream *s)
             syslog(LOG_ERR, "accept: %s", strerror(errno));
         return;
     }
+    memset(&tmp, 0, sizeof(tmp));
+    tmp.fd = nfd;
     if (calen < sizeof(ca) || ca.sin_family != AF_INET)
     {
-        reply(nfd, "ERR IPv4 peer required");
+        reply(&tmp, "ERR IPv4 peer required");
         close(nfd);
         return;
     }
-    if (c->fd >= 0)
+    tmp.peer = ca.sin_addr;
+    c = client_slot(srv);
+    if (!c)
     {
-        const char *why = client_dead(c->fd);
-        char a[INET_ADDRSTRLEN], b[INET_ADDRSTRLEN];
-
-        inet_ntop(AF_INET, &ca.sin_addr, a, sizeof(a));
-        inet_ntop(AF_INET, &c->peer, b, sizeof(b));
-        if (!why)
-        {
-            syslog(LOG_NOTICE, "rejecting %s: client %s already connected", a, b);
-            reply(nfd, "ERR busy");
-            close(nfd);
-            return;
-        }
-        syslog(LOG_NOTICE, "client %s is gone (%s), taking %s", b, why, a);
-        client_close(c, s, why);
+        syslog(LOG_NOTICE, "rejecting %s: %d clients already connected", inet_ntoa(tmp.peer),
+               MAX_CLIENTS);
+        reply(&tmp, "ERR busy");
+        close(nfd);
+        return;
     }
-    c->fd = nfd;
-    c->peer = ca.sin_addr;
-    c->line_len = 0;
-    c->line_overflow = 0;
+    *c = tmp;
     tune_client(c->fd);
     syslog(LOG_INFO, "client %s connected", inet_ntoa(c->peer));
+}
+
+/*
+ * Wait for and process one round of events. Clients that own a stream come
+ * first: their STOP or EOF must be seen before the START of a host that
+ * reconnects right after closing, or that would get "ERR busy". New
+ * connections come last for the same reason.
+ */
+static int serve(struct server *srv, int lfd, const sigset_t *waitmask)
+{
+    struct pollfd pfd[1 + MAX_CLIENTS];
+    unsigned int i, round, done = 0;
+
+    /* a negative fd (free slot) is ignored by poll */
+    pfd[0] = (struct pollfd){.fd = lfd, .events = POLLIN};
+    for (i = 0; i < MAX_CLIENTS; i++)
+        pfd[1 + i] = (struct pollfd){.fd = srv->clients[i].fd, .events = POLLIN};
+    if (ppoll(pfd, 1 + MAX_CLIENTS, NULL, waitmask) < 0)
+    {
+        if (errno == EINTR)
+            return 0;
+        syslog(LOG_ERR, "poll: %s", strerror(errno));
+        return -1;
+    }
+
+    for (round = 0; round < 2; round++)
+    {
+        for (i = 0; i < MAX_CLIENTS; i++)
+        {
+            struct client *c = &srv->clients[i];
+
+            if (done & (1u << i))
+                continue;
+            if (round == 0 && srv->rx.owner != c && srv->tx.owner != c)
+                continue;
+            done |= 1u << i;
+            /* fd < 0: closed by the START of another client in this round */
+            if (c->fd >= 0 && (pfd[1 + i].revents & (POLLIN | POLLHUP | POLLERR)))
+                client_read(srv, c);
+        }
+    }
+
+    if (pfd[0].revents & POLLIN)
+        client_accept(srv, lfd);
+    return 0;
 }
 
 static void usage(const char *prog)
@@ -1240,10 +1943,10 @@ static void usage(const char *prog)
 int main(int argc, char **argv)
 {
     unsigned int port = IQNET_CTRL_PORT;
-    struct client c = {.fd = -1};
     struct sigaction sa;
     sigset_t quitmask, waitmask;
-    struct stream s;
+    struct server srv;
+    unsigned int i;
     int lfd, opt;
 
     while ((opt = getopt(argc, argv, "fp:F:h")) != -1)
@@ -1300,7 +2003,11 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    stream_init(&s);
+    memset(&srv, 0, sizeof(srv));
+    for (i = 0; i < MAX_CLIENTS; i++)
+        srv.clients[i].fd = -1;
+    stream_init(&srv.rx);
+    tx_init(&srv.tx);
     syslog(LOG_INFO, "listening on TCP port %u", port);
 
     /*
@@ -1315,44 +2022,15 @@ int main(int argc, char **argv)
     sigdelset(&waitmask, SIGINT);
 
     while (!g_quit)
-    {
-        struct pollfd pfd[2];
-        nfds_t nfds = 1;
-
-        pfd[0].fd = lfd;
-        pfd[0].events = POLLIN;
-        pfd[0].revents = 0;
-        if (c.fd >= 0)
-        {
-            pfd[1].fd = c.fd;
-            pfd[1].events = POLLIN;
-            pfd[1].revents = 0;
-            nfds = 2;
-        }
-        if (ppoll(pfd, nfds, NULL, &waitmask) < 0)
-        {
-            if (errno == EINTR)
-                continue;
-            syslog(LOG_ERR, "poll: %s", strerror(errno));
+        if (serve(&srv, lfd, &waitmask))
             break;
-        }
-
-        /*
-         * Existing client first: its EOF (e.g. a host that reconnects
-         * right after closing) must be seen before the new connection
-         * is judged, or the reconnect would get "ERR busy".
-         */
-        if (nfds == 2 && c.fd >= 0 && (pfd[1].revents & (POLLIN | POLLHUP | POLLERR)))
-            client_read(&c, &s);
-
-        if (pfd[0].revents & POLLIN)
-            client_accept(lfd, &c, &s);
-    }
 
     syslog(LOG_INFO, "exiting");
-    stream_stop(&s);
-    if (c.fd >= 0)
-        close(c.fd);
+    tx_stop(&srv.tx);
+    stream_stop(&srv.rx);
+    for (i = 0; i < MAX_CLIENTS; i++)
+        if (srv.clients[i].fd >= 0)
+            close(srv.clients[i].fd);
     close(lfd);
     closelog();
     return 0;

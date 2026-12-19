@@ -19,7 +19,8 @@ with `-I`.
 ## Usage
 
     ./iqnet_rx [-H board_ip] [-p udp_port] [-m cs12|cs8|cs16] [-T kernel|pl]
-               [-l payload] [-s seconds] [-g gso] [-b blocks] [-B block_size]
+               [-l payload] [-c channels] [-d decim] [-s seconds]
+               [-g gso] [-b blocks] [-B block_size]
                [-o dumpfile] [-r MiB] [-v]
 
 | option | default | meaning |
@@ -30,6 +31,8 @@ with `-I`.
 | `-m`   | cs12 | PL packing mode: cs12 = 3 B/IQ, cs8 = 2 B/IQ, cs16 = 4 B/IQ |
 | `-T`   | (board default, kernel) | `path=` in START: `kernel` (iqnet.ko) or `pl` (PL streamer) |
 | `-l`   | (board default, 1440) | `payload=` in START: IQ bytes per datagram, a multiple of 24, 24..8952 (`IQNET_MAX_PAYLOAD`). Checked locally. The board allows at most 1440 (`IQNET_STD_PAYLOAD`) for `kernel`; above 1440 the host needs MTU 9000. |
+| `-c`, `--channels` | (board default, 1) | `channels=` in START: 1 = first, 2 = second, 3 = both, interleaved. With `cs12` and both channels the payload must be a multiple of 48. |
+| `-d`, `--decim` | (board default, 1) | `decim=` in START: decimation in the PL, 1, 2, 4 or 8. Only with `-T pl`. |
 | `-s`   | 10 | run time in seconds. 0 runs until Ctrl+C. |
 | `-g`   | (board default) | `gso=` in START: datagrams per sendmsg (UDP GSO), 0..44 (`IQNET_MAX_GSO`) |
 | `-b`   | (board default, 16) | `blocks=` in START: number of IIO DMA blocks, 1..64 (`IQNET_MAX_BLOCKS`) |
@@ -48,6 +51,7 @@ Examples:
     ./iqnet_rx -m cs12 -s 30
     ./iqnet_rx -m cs16 -g 16 -b 32 -s 0 -o /tmp/iq.cs16
     ./iqnet_rx -m cs12 -T pl -l 8952 -s 30 -v     # jumbo frames: MTU 9000 on the host
+    ./iqnet_rx -m cs12 -T pl -c 3 -d 4 -s 30      # both channels, decimated by 4 in the PL
 
 ## What it does
 
@@ -62,7 +66,7 @@ Examples:
    At about 115 MB/s on GbE, every 1500 B datagram costs about 2.3 KB of
    skb truesize. A 128 MiB buffer therefore gives roughly 0.5 s of headroom.
 2. Connects to TCP `board:30433` and discards any stale datagrams. It then
-   sends `START <port> <mode> [path=] [payload=] [blocks=] [block_size=] [gso=]`
+   sends `START <port> <mode> [path=] [payload=] [channels=] [decim=] [blocks=] [block_size=] [gso=]`
    and parses `OK <payload_len> <block_size>`. The datagram size used from
    then on is the `payload_len` of this reply (it may differ from `-l`; a
    note is printed then). `block_size` is 0 for `path=pl`, which has no IIO
@@ -92,7 +96,8 @@ Examples:
      seq / duplicate / CS12 sync state is reset and `restarts` is counted.
 4. Prints one line per second with the following fields:
    - payload MB/s (10^6 B);
-   - Msps, which is payload B/s divided by the bytes per IQ for the mode;
+   - Msps per channel, which is payload B/s divided by the bytes per IQ for
+     the mode and by the number of channels;
    - datagrams/s;
    - datagrams lost in that interval and the loss % (lost / (received + lost));
    - reordered count;
@@ -164,6 +169,11 @@ its absolute stream offset as `hdr.offset + position`.
   alignment was lost.
 - **Unchecked syncs.** Sync bursts after a gap, or in late (reordered)
   datagrams, are counted as `unchecked`.
+
+With both channels (`-c 3`) bursts of the two channels are interleaved by 4
+bytes and each channel has its own sync bursts. They are separated and checked
+channel by channel; the counters are sums, and the offsets in the messages count
+the bytes of that channel only (stream offset / 2).
 
 The counters are reported in the per-second line as
 `sync <found> ok <ok> err <counter+period+missing+phase> unchk <n>`.

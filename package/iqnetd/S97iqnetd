@@ -1,8 +1,8 @@
 #!/bin/sh
 #
-# Starts iqnetd, the control daemon for iqnet zero-copy UDP IQ streaming
-# (TCP control port 30433). Loads the iqnet kernel module first; the
-# daemon only opens /dev/iqnet when a client sends START.
+# Starts iqnetd, the control daemon for iqnet UDP IQ streaming (TCP control
+# port 30433). Loads the iqnet kernel module first; the daemon only opens
+# /dev/iqnet when a client asks for something.
 
 NAME=iqnetd
 DAEMON=/usr/sbin/$NAME
@@ -45,8 +45,8 @@ stop() {
 		echo "OK (not running)"
 		return 0
 	fi
-	# SIGTERM: iqnetd stops a running stream (IQNET_IOC_STOP waits for
-	# in-flight blocks) and releases the IIO buffer before exiting.
+	# SIGTERM: iqnetd stops the running streams (IQNET_IOC_STOP waits for
+	# in-flight blocks) and releases the IIO buffers before exiting.
 	start-stop-daemon -K -q -x "$DAEMON"
 	i=0
 	while running && [ $i -lt $STOP_TIMEOUT ]; do

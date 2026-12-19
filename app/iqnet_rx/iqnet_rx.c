@@ -6,7 +6,8 @@
  * START streaming to it, receives with recvmmsg(), validates the iqnet
  * header, tracks lost / reordered / duplicated datagrams, prints a
  * per-second report and, for CS12, checks the PL sync bursts (magic +
- * 32-bit counter every 262144 samples) using absolute stream offsets.
+ * 32-bit counter every 262144 samples) using absolute stream offsets. With
+ * two channels every channel has its own sync bursts and is checked apart.
  * Offset jumps without a seq gap are board-side loss (DMA overflow, dropped
  * short blocks); seq == 0 && offset == 0 while a stream is active is a
  * restart of the stream on the board (state is reset, restarts counted).
@@ -63,7 +64,10 @@ struct opts
     const char *mode;
     const char *path; /* NULL = not sent (board default: kernel) */
     long payload;     /* -1 = not sent */
-    unsigned bytes_per_iq;
+    long channels;    /* bit mask, -1 = not sent (board default: 1) */
+    long decim;       /* -1 = not sent (board default: 1) */
+    unsigned channels_n;
+    unsigned bytes_per_iq; /* one sample of one channel */
     int cs12;
     double seconds; /* 0 = until Ctrl+C */
     long gso;       /* -1 = not sent */
@@ -81,6 +85,9 @@ static struct opts o = {
     .mode = "cs12",
     .path = NULL,
     .payload = -1,
+    .channels = -1,
+    .decim = -1,
+    .channels_n = 1,
     .bytes_per_iq = 3,
     .cs12 = 1,
     .seconds = 10,
@@ -133,20 +140,26 @@ static uint64_t gap_events; /* forward seq jumps + board offset jumps + restarts
 static uint64_t seen[SEEN_BITS / 64];
 static uint32_t max_rxq_ovfl; /* SO_RXQ_OVFL: socket drops (host side) */
 
-/* CS12 sync tracker */
-static int sync_have_last;
-static uint64_t sync_last_off;
-static uint32_t sync_last_counter;
-static uint64_t sync_last_gap_events;
-static int sync_missing_flagged;
-static int sync_phase_known;
-static unsigned sync_phase;
-/* last bytes of the previous in-order datagram, for sync bursts that
- * straddle two datagrams (only when the burst phase is not 0) */
-static uint8_t tail[IQNET_BURST - 1];
-static unsigned tail_len;
-static uint64_t tail_end;
-static int tail_valid;
+/* CS12 sync tracker of one channel. Its offsets count the bytes of that
+ * channel only: stream offset / number of channels. */
+struct sync_track
+{
+    int have_last;
+    uint64_t last_off;
+    uint32_t last_counter;
+    uint64_t last_gap_events;
+    int missing_flagged;
+    int phase_known;
+    unsigned phase;
+    /* last bytes of the previous in-order datagram, for sync bursts that
+     * straddle two datagrams (only when the burst phase is not 0) */
+    uint8_t tail[IQNET_BURST - 1];
+    unsigned tail_len;
+    uint64_t tail_end;
+    int tail_valid;
+};
+
+static struct sync_track tracks[2];
 
 /* raw payload dump */
 static int dump_fd = -1;
@@ -242,25 +255,33 @@ static void dump_put(uint64_t off, const uint8_t *p, size_t len)
 /* ------------------------------------------------------------------ */
 /* CS12 sync check                                                     */
 
-static void sync_hit(uint64_t abs, uint32_t counter, int in_order)
+/* which channel a message is about; nothing to say if there is only one */
+static const char *track_name(const struct sync_track *tr)
+{
+    if (o.channels_n == 1)
+        return "";
+    return tr == &tracks[0] ? "channel 1: " : "channel 2: ";
+}
+
+static void sync_hit(struct sync_track *tr, uint64_t abs, uint32_t counter, int in_order)
 {
     unsigned ph = (unsigned)(abs % IQNET_BURST);
 
     c.sync_found++;
-    if (!sync_phase_known)
+    if (!tr->phase_known)
     {
-        sync_phase_known = 1;
-        sync_phase = ph;
-        printf("cs12: first sync burst at offset %" PRIu64 " (burst phase %u), counter %" PRIu32
+        tr->phase_known = 1;
+        tr->phase = ph;
+        printf("cs12: %sfirst sync burst at offset %" PRIu64 " (burst phase %u), counter %" PRIu32
                "\n",
-               abs, ph, counter);
+               track_name(tr), abs, ph, counter);
     }
-    else if (ph != sync_phase)
+    else if (ph != tr->phase)
     {
         c.sync_phase_chg++;
-        fprintf(stderr, "cs12: sync burst phase changed %u -> %u at offset %" PRIu64 "\n",
-                sync_phase, ph, abs);
-        sync_phase = ph;
+        fprintf(stderr, "cs12: %ssync burst phase changed %u -> %u at offset %" PRIu64 "\n",
+                track_name(tr), tr->phase, ph, abs);
+        tr->phase = ph;
     }
 
     if (!in_order)
@@ -270,18 +291,18 @@ static void sync_hit(uint64_t abs, uint32_t counter, int in_order)
         return;
     }
 
-    if (sync_have_last)
+    if (tr->have_last)
     {
-        if (gap_events != sync_last_gap_events)
+        if (gap_events != tr->last_gap_events)
         {
             c.sync_unchecked++;
         }
         else
         {
-            uint64_t dist = abs - sync_last_off;
+            uint64_t dist = abs - tr->last_off;
             int bad = 0;
 
-            if (counter != sync_last_counter + 1)
+            if (counter != tr->last_counter + 1)
             {
                 c.sync_counter_err++;
                 bad = 1;
@@ -293,45 +314,46 @@ static void sync_hit(uint64_t abs, uint32_t counter, int in_order)
             }
             if (bad)
                 fprintf(stderr,
-                        "cs12: sync error at offset %" PRIu64 ": counter %" PRIu32 " -> %" PRIu32
+                        "cs12: %ssync error at offset %" PRIu64 ": counter %" PRIu32 " -> %" PRIu32
                         " (delta %" PRId64 "), distance %" PRIu64 " B (expected %" PRIu64
                         ") with no datagram lost\n",
-                        abs, sync_last_counter, counter,
-                        (int64_t)counter - (int64_t)sync_last_counter, dist, CS12_SYNC_PERIOD);
+                        track_name(tr), abs, tr->last_counter, counter,
+                        (int64_t)counter - (int64_t)tr->last_counter, dist, CS12_SYNC_PERIOD);
             else
                 c.sync_ok++;
         }
     }
-    sync_have_last = 1;
-    sync_last_off = abs;
-    sync_last_counter = counter;
-    sync_last_gap_events = gap_events;
-    sync_missing_flagged = 0;
+    tr->have_last = 1;
+    tr->last_off = abs;
+    tr->last_counter = counter;
+    tr->last_gap_events = gap_events;
+    tr->missing_flagged = 0;
 }
 
-static void sync_scan(const uint8_t *p, unsigned len, uint64_t off, int in_order)
+static void sync_scan(struct sync_track *tr, const uint8_t *p, unsigned len, uint64_t off,
+                      int in_order)
 {
     unsigned pos = 0;
 
     /* burst that started in the previous datagram and ends in this one */
-    if (in_order && tail_valid && tail_end == off)
+    if (in_order && tr->tail_valid && tr->tail_end == off)
     {
         uint8_t w[2 * (IQNET_BURST - 1)];
         unsigned head = len < IQNET_BURST - 1 ? len : IQNET_BURST - 1;
-        unsigned wl = tail_len + head;
+        unsigned wl = tr->tail_len + head;
 
-        memcpy(w, tail, tail_len);
-        memcpy(w + tail_len, p, head);
-        for (unsigned s = 0; s < tail_len; s++)
+        memcpy(w, tr->tail, tr->tail_len);
+        memcpy(w + tr->tail_len, p, head);
+        for (unsigned s = 0; s < tr->tail_len; s++)
         {
-            if (s + IQNET_BURST <= tail_len || s + IQNET_BURST > wl)
+            if (s + IQNET_BURST <= tr->tail_len || s + IQNET_BURST > wl)
                 continue;
             if (memcmp(w + s, CS12_MAGIC, sizeof(CS12_MAGIC)) == 0)
             {
                 uint32_t cnt;
 
                 memcpy(&cnt, w + s + 20, 4);
-                sync_hit(off - tail_len + s, le32toh(cnt), 1);
+                sync_hit(tr, off - tr->tail_len + s, le32toh(cnt), 1);
             }
         }
     }
@@ -348,7 +370,7 @@ static void sync_scan(const uint8_t *p, unsigned len, uint64_t off, int in_order
         if (mp + IQNET_BURST > len)
             break; /* counter in the next datagram: straddle path */
         memcpy(&cnt, m + 20, 4);
-        sync_hit(off + mp, le32toh(cnt), in_order);
+        sync_hit(tr, off + mp, le32toh(cnt), in_order);
         pos = mp + sizeof(CS12_MAGIC);
     }
 
@@ -356,21 +378,21 @@ static void sync_scan(const uint8_t *p, unsigned len, uint64_t off, int in_order
         return;
 
     /* the next sync position is fully received, gap-free, but no magic */
-    if (sync_have_last && !sync_missing_flagged && gap_events == sync_last_gap_events &&
-        off + len >= sync_last_off + CS12_SYNC_PERIOD + IQNET_BURST)
+    if (tr->have_last && !tr->missing_flagged && gap_events == tr->last_gap_events &&
+        off + len >= tr->last_off + CS12_SYNC_PERIOD + IQNET_BURST)
     {
         c.sync_missing++;
-        sync_missing_flagged = 1;
+        tr->missing_flagged = 1;
         fprintf(stderr,
-                "cs12: no sync burst at expected offset %" PRIu64
+                "cs12: %sno sync burst at expected offset %" PRIu64
                 " (no datagram lost): alignment lost\n",
-                sync_last_off + CS12_SYNC_PERIOD);
+                track_name(tr), tr->last_off + CS12_SYNC_PERIOD);
     }
 
-    tail_len = len < IQNET_BURST - 1 ? len : IQNET_BURST - 1;
-    memcpy(tail, p + len - tail_len, tail_len);
-    tail_end = off + len;
-    tail_valid = 1;
+    tr->tail_len = len < IQNET_BURST - 1 ? len : IQNET_BURST - 1;
+    memcpy(tr->tail, p + len - tr->tail_len, tr->tail_len);
+    tr->tail_end = off + len;
+    tr->tail_valid = 1;
 }
 
 /* ------------------------------------------------------------------ */
@@ -395,6 +417,8 @@ static inline void seen_clear(uint32_t s)
  * stream. Keep the counters, reset the sequence / sync / tail state. */
 static void stream_restart(void)
 {
+    const unsigned burst = IQNET_BURST * o.channels_n;
+
     c.restarts++;
     gap_events++;
     fprintf(stderr,
@@ -403,14 +427,29 @@ static void stream_restart(void)
     expected_seq = 0;
     expected_off = 0;
     memset(seen, 0, sizeof(seen));
-    sync_have_last = 0;
-    sync_missing_flagged = 0;
-    sync_phase_known = 0; /* the new stream may start at another burst phase */
-    tail_valid = 0;
+    memset(tracks, 0, sizeof(tracks)); /* the burst phase may change too */
     /* dump: append the new stream behind the previous one */
     dump_flush();
-    dump_stream_base += (stream_end + IQNET_BURST - 1) / IQNET_BURST * IQNET_BURST;
+    dump_stream_base += (stream_end + burst - 1) / burst * burst;
     stream_end = 0;
+}
+
+/* two channels: 4 bytes (I, Q) of one and 4 of the other take turns */
+static void sync_scan_all(const uint8_t *p, unsigned len, uint64_t off, int in_order)
+{
+    static uint8_t one[IQNET_MAX_PAYLOAD / 2 + 4];
+
+    if (o.channels_n == 1)
+    {
+        sync_scan(&tracks[0], p, len, off, in_order);
+        return;
+    }
+    for (unsigned ch = 0; ch < 2; ch++)
+    {
+        for (unsigned i = 0; 8 * i + 8 <= len; i++)
+            memcpy(one + 4 * i, p + 8 * i + 4 * ch, 4);
+        sync_scan(&tracks[ch], one, len / 8 * 4, off / 2, in_order);
+    }
 }
 
 static void process(const uint8_t *buf, unsigned n)
@@ -503,7 +542,7 @@ static void process(const uint8_t *buf, unsigned n)
     c.dgrams++;
     c.bytes += len;
     if (o.cs12)
-        sync_scan(buf + IQNET_HDR_LEN, len, off, in_order);
+        sync_scan_all(buf + IQNET_HDR_LEN, len, off, in_order);
     dump_put(off, buf + IQNET_HDR_LEN, len);
 }
 
@@ -951,7 +990,7 @@ static void report(double t, double dt, const struct counters *prev)
 
     printf("[%6.1fs] %7.2f MB/s %7.3f Msps %7.0f dgram/s  lost %6" PRId64
            " (%6.3f%%) reord %" PRIu64,
-           t, by / dt / 1e6, by / dt / o.bytes_per_iq / 1e6, dg / dt, lo,
+           t, by / dt / 1e6, by / dt / o.bytes_per_iq / o.channels_n / 1e6, dg / dt, lo,
            tot > 0 ? 100.0 * (lo > 0 ? lo : 0) / tot : 0.0, c.reordered - prev->reordered);
     if (o.cs12)
         printf("  | sync %" PRIu64 " ok %" PRIu64 " err %" PRIu64 " unchk %" PRIu64, c.sync_found,
@@ -993,7 +1032,10 @@ static void usage(const char *argv0, FILE *f)
             "  -T, --path PATH        board: kernel (iqnet.ko) | pl (PL streamer);\n"
             "                         board default kernel\n"
             "  -l, --payload BYTES    board: IQ bytes per datagram, multiple of %u,\n"
-            "                         %u..%u (kernel: <= %u; > %u needs MTU 9000)\n"
+            "                         %u..%u (kernel: <= %u; > %u needs MTU 9000);\n"
+            "                         multiple of %u for cs12 with two channels\n"
+            "  -c, --channels MASK    board: 1 | 2 | 3 = first, second, both; board default 1\n"
+            "  -d, --decim N          board: decimation in the PL, 1 | 2 | 4 | 8 (path=pl)\n"
             "  -s, --seconds SEC      run time, 0 = until Ctrl+C (default 10)\n"
             "  -g, --gso SEGS         board: datagrams per sendmsg (UDP GSO), 0..%u\n"
             "  -b, --blocks N         board: number of IIO DMA blocks, 1..%u\n"
@@ -1005,11 +1047,11 @@ static void usage(const char *argv0, FILE *f)
             "  -v, --verbose          log gaps, control traffic, etc.; at the end compare\n"
             "                         the board's overflows with the receiver's offset gaps\n"
             "  -h, --help             this help\n\n"
-            "Options -T/-l/-g/-b/-B are only sent in START when given (board defaults\n"
+            "Options -T/-l/-c/-d/-g/-b/-B are only sent in START when given (board defaults\n"
             "otherwise). The datagram size is taken from the board's OK reply.\n"
             "Ctrl+C stops cleanly (STATS + STOP); a second Ctrl+C exits immediately.\n",
             argv0, IQNET_CTRL_PORT, IQNET_BURST, IQNET_BURST, IQNET_MAX_PAYLOAD, IQNET_STD_PAYLOAD,
-            IQNET_STD_PAYLOAD, IQNET_MAX_GSO, IQNET_MAX_BLOCKS);
+            IQNET_STD_PAYLOAD, 2 * IQNET_BURST, IQNET_MAX_GSO, IQNET_MAX_BLOCKS);
 }
 
 static long parse_num(const char *s, const char *what, long min, long max)
@@ -1036,6 +1078,8 @@ int main(int argc, char **argv)
         {"mode", required_argument, 0, 'm'},
         {"path", required_argument, 0, 'T'},
         {"payload", required_argument, 0, 'l'},
+        {"channels", required_argument, 0, 'c'},
+        {"decim", required_argument, 0, 'd'},
         {"seconds", required_argument, 0, 's'},
         {"gso", required_argument, 0, 'g'},
         {"blocks", required_argument, 0, 'b'},
@@ -1054,7 +1098,7 @@ int main(int argc, char **argv)
     double t0, t_end, next_rep, t_prev, t_stop;
     struct counters prev;
 
-    while ((ch = getopt_long(argc, argv, "H:p:P:m:T:l:s:g:b:B:o:r:vh", lopts, NULL)) != -1)
+    while ((ch = getopt_long(argc, argv, "H:p:P:m:T:l:c:d:s:g:b:B:o:r:vh", lopts, NULL)) != -1)
     {
         switch (ch)
         {
@@ -1084,6 +1128,18 @@ int main(int argc, char **argv)
                 {
                     fprintf(stderr, "invalid payload '%s' (must be a multiple of %u)\n", optarg,
                             IQNET_BURST);
+                    return 2;
+                }
+                break;
+            case 'c':
+                o.channels = parse_num(optarg, "channels", 1, 3);
+                o.channels_n = o.channels == 3 ? 2 : 1;
+                break;
+            case 'd':
+                o.decim = parse_num(optarg, "decimation", 1, 8);
+                if (o.decim & (o.decim - 1))
+                {
+                    fprintf(stderr, "invalid decimation '%s' (1|2|4|8)\n", optarg);
                     return 2;
                 }
                 break;
@@ -1150,6 +1206,13 @@ int main(int argc, char **argv)
         return 2;
     }
 
+    if (o.cs12 && o.channels_n == 2 && o.payload >= 0 && o.payload % (2 * IQNET_BURST))
+    {
+        fprintf(stderr, "invalid payload %ld (cs12 with two channels: a multiple of %u)\n",
+                o.payload, 2 * IQNET_BURST);
+        return 2;
+    }
+
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_STREAM;
     gai = getaddrinfo(o.host, NULL, &hints, &ai);
@@ -1199,6 +1262,10 @@ int main(int argc, char **argv)
             l += snprintf(cmd + l, sizeof(cmd) - (size_t)l, " path=%s", o.path);
         if (o.payload >= 0)
             l += snprintf(cmd + l, sizeof(cmd) - (size_t)l, " payload=%ld", o.payload);
+        if (o.channels >= 0)
+            l += snprintf(cmd + l, sizeof(cmd) - (size_t)l, " channels=%ld", o.channels);
+        if (o.decim >= 0)
+            l += snprintf(cmd + l, sizeof(cmd) - (size_t)l, " decim=%ld", o.decim);
         if (o.blocks >= 0)
             l += snprintf(cmd + l, sizeof(cmd) - (size_t)l, " blocks=%ld", o.blocks);
         if (o.block_size >= 0)
@@ -1233,13 +1300,13 @@ int main(int argc, char **argv)
                o.payload);
     if (block_size_reply)
         printf("stream: path %s, mode %s, payload %u B/datagram, block %u B (%u datagrams/block), "
-               "%u B/IQ\n",
+               "%u channel(s) x %u B/IQ\n",
                o.path ? o.path : "kernel", o.mode, payload_len, block_size_reply,
-               block_size_reply / payload_len, o.bytes_per_iq);
+               block_size_reply / payload_len, o.channels_n, o.bytes_per_iq);
     else
         printf("stream: path %s, mode %s, payload %u B/datagram, no IIO blocks (PL streamer), "
-               "%u B/IQ\n",
-               o.path ? o.path : "pl", o.mode, payload_len, o.bytes_per_iq);
+               "%u channel(s) x %u B/IQ\n",
+               o.path ? o.path : "pl", o.mode, payload_len, o.channels_n, o.bytes_per_iq);
 
     /* 3. receive loop */
     t0 = now_s();
@@ -1330,8 +1397,9 @@ int main(int argc, char **argv)
             dt = 1e-9;
         printf("\n==== summary (%.1f s) ====\n", dt);
         printf("datagrams     %" PRIu64 "  (%.0f /s)\n", c.dgrams, c.dgrams / dt);
-        printf("payload       %" PRIu64 " B  (%.2f MB/s, %.3f Msps %s)\n", c.bytes,
-               c.bytes / dt / 1e6, c.bytes / dt / o.bytes_per_iq / 1e6, o.mode);
+        printf("payload       %" PRIu64 " B  (%.2f MB/s, %.3f Msps %s x %u ch)\n", c.bytes,
+               c.bytes / dt / 1e6, c.bytes / dt / o.bytes_per_iq / o.channels_n / 1e6, o.mode,
+               o.channels_n);
         printf("lost          %" PRId64 "  (%.4f%%), gap events %" PRIu64 "\n", c.lost,
                tot > 0 ? 100.0 * (c.lost > 0 ? c.lost : 0) / tot : 0.0, gap_events);
         printf("reordered     %" PRIu64 ", duplicates %" PRIu64 "\n", c.reordered, c.dups);
@@ -1354,12 +1422,16 @@ int main(int argc, char **argv)
                    ", unchecked %" PRIu64 "\n",
                    c.sync_found, c.sync_ok, c.sync_counter_err, c.sync_period_err, c.sync_missing,
                    c.sync_phase_chg, c.sync_unchecked);
-            if (sync_phase_known)
-                printf("cs12 phase    %u (stream offset of sync bursts mod %u)\n", sync_phase,
-                       IQNET_BURST);
-            else if (c.bytes >= CS12_SYNC_PERIOD + IQNET_BURST)
-                printf("cs12 WARNING  no sync burst found in %" PRIu64 " B: not a CS12 stream?\n",
-                       c.bytes);
+            for (unsigned ch = 0; ch < o.channels_n; ch++)
+            {
+                if (tracks[ch].phase_known)
+                    printf("cs12 phase    %u (channel %u: offset of sync bursts mod %u)\n",
+                           tracks[ch].phase, ch + 1, IQNET_BURST);
+                else if (c.bytes / o.channels_n >= CS12_SYNC_PERIOD + IQNET_BURST)
+                    printf("cs12 WARNING  channel %u: no sync burst found in %" PRIu64
+                           " B: not a CS12 stream?\n",
+                           ch + 1, c.bytes);
+            }
         }
         print_stats();
         {
