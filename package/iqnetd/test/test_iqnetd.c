@@ -667,6 +667,18 @@ static void test_concurrent(void)
     close(c);
 }
 
+/* kill() returns before the daemon stands still, and what is sent next could still be served */
+static void daemon_pause(void)
+{
+    int status;
+
+    kill(daemon_pid, SIGSTOP);
+    if (daemon_pid != waitpid(daemon_pid, &status, WUNTRACED) || !WIFSTOPPED(status))
+    {
+        die("daemon_pause");
+    }
+}
+
 /*
  * Events that reach the daemon in one round of its poll loop. It is stopped
  * while they are made, so the outcome does not depend on timing.
@@ -680,7 +692,7 @@ static void test_same_round(void)
     b = conn();
     /* the stream is released and taken by a client that is polled earlier */
     EXPECT(b, "TXSTART 6001 cs8", "OK 30434 262144 8952");
-    kill(daemon_pid, SIGSTOP);
+    daemon_pause();
     send_raw(a, "TXSTART 6002 cs8\n", 17);
     send_raw(b, "TXSTOP\n", 7);
     kill(daemon_pid, SIGCONT);
@@ -690,7 +702,7 @@ static void test_same_round(void)
 
     /* the owner says something and is gone: its EOF is behind the data */
     EXPECT(a, "START 6001 cs8 path=pl", "OK 1440 0");
-    kill(daemon_pid, SIGSTOP);
+    daemon_pause();
     send_raw(a, "STATS\n", 6);
     close(a);
     send_raw(b, "START 6002 cs8 path=pl\n", 23);
@@ -702,7 +714,7 @@ static void test_same_round(void)
     c = conn();
     d = conn();
     EXPECT_PREFIX(d, "CAPS", "CAPS ");
-    kill(daemon_pid, SIGSTOP);
+    daemon_pause();
     send_raw(d, "STATS\n", 6);
     close(d);
     e = conn();

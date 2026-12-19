@@ -507,7 +507,7 @@ static int udp_open(int tcp)
 {
     struct sockaddr_in la = {0};
     socklen_t len = sizeof(la);
-    const int df = IP_PMTUDISC_DO, size = 4 << 20;
+    const int df = IP_PMTUDISC_DO, size = 4 << 20, on = 1;
     int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
 
     if (0 > fd)
@@ -518,6 +518,12 @@ static int udp_open(int tcp)
     /* the PL does not reassemble: rather fail with EMSGSIZE than send fragments */
     setsockopt(fd, IPPROTO_IP, IP_MTU_DISCOVER, &df, sizeof(df));
     setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size));
+    /*
+     * The first window is more than the 100 packets the fq qdisc takes from
+     * one socket. Without this the kernel drops the rest without an error;
+     * with it send_all() gets ENOBUFS and tries again.
+     */
+    setsockopt(fd, IPPROTO_IP, IP_RECVERR, &on, sizeof(on));
     getsockname(tcp, (struct sockaddr *)&la, &len);
     la.sin_port = htons((uint16_t)o.udp_port);
     if (0 > bind(fd, (struct sockaddr *)&la, sizeof(la)))
@@ -568,6 +574,18 @@ static void udp_drain(int fd)
     }
 }
 
+/* IP_RECVERR also queues ICMP errors, and poll() does not sleep while one is there */
+static void errqueue_drain(int fd)
+{
+    uint8_t buf[1];
+    struct iovec iov = {.iov_base = buf, .iov_len = sizeof(buf)};
+    struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1};
+
+    while (0 <= recvmsg(fd, &msg, MSG_ERRQUEUE | MSG_DONTWAIT))
+    {
+    }
+}
+
 /* take every status datagram that has arrived */
 static void status_poll(link_t *l)
 {
@@ -584,6 +602,7 @@ static void status_poll(link_t *l)
             if (ECONNREFUSED == errno)
             {
                 l->refused++;
+                errqueue_drain(l->udp);
                 continue;
             }
             return;
@@ -672,6 +691,7 @@ static int send_all(link_t *l, dgram_t *const *list, unsigned int n)
         {
             /* the error of an earlier datagram; this one was not sent */
             l->refused++;
+            errqueue_drain(l->udp);
         }
         else if (EMSGSIZE == errno)
         {
