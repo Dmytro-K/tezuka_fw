@@ -1,5 +1,5 @@
 # PlutoSky R2 as a pure transceiver with the pluto-direct bitstream
-# (plutosdr-learn/pluto-direct): kernel, iiod, iqnetd and network access, SD
+# (https://github.com/Dmytro-K/pluto-direct): kernel, iiod, iqnetd and network access, SD
 # boot only. No Maia, DATV, MQTT or web UI. The hardware is the same as
 # plutoskyr2, whose files are used in place.
 BR2_arm=y
