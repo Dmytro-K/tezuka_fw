@@ -12,8 +12,12 @@
  * wrote it for the IIO DMA). payload_len is a multiple of 24 (one CS12
  * burst), with two channels in CS12 a multiple of 48, so the CS12 burst
  * phase is the same in every datagram and survives packet loss. Two
- * channels are interleaved (A, B) as util_cpack2 packs them. Two senders
- * produce this format:
+ * channels are interleaved (A, B) as util_cpack2 packs them.
+ * With path=pl the samples can also be compressed (ADLNS8-B32, ADLNS6-B32).
+ * The payload is then a whole number of groups of IQNET_AD8_GROUP or
+ * IQNET_AD6_GROUP bytes, and every datagram can be decoded on its own.
+ * docs/design.md of pluto-direct describes the blocks. Two senders produce
+ * this format:
  *   path=kernel  iqnet.ko sends IIO DMA blocks; datagrams never span two
  *                blocks, block size is a multiple of payload_len,
  *                payload_len <= IQNET_STD_PAYLOAD.
@@ -33,7 +37,10 @@
  * The byte order is that of RX, but the full scale of CS16 is +-32767
  * (CS12 +-2047, CS8 +-127) and CS12 has no sync bursts: the alignment comes
  * from offset. payload_len is a multiple of 24 (two-channel CS12: 48), at
- * most IQNET_MAX_PAYLOAD. seq and offset start at 0 after TXSTART. The PL
+ * most IQNET_MAX_PAYLOAD. In ADLNS the full scale is that of CS16 and all
+ * datagrams of a stream have the same payload_len, whole groups. The zeros
+ * of a gap are then decoded like data, and stay close to the last sample
+ * at first. seq and offset start at 0 after TXSTART. The PL
  * plays a forward jump in offset as zeros, so the time scale survives loss;
  * a datagram with an offset already passed is dropped. IQNET_TX_F_EOB marks
  * the last datagram of a burst: running dry after it is not an underflow.
@@ -55,10 +62,12 @@
  *   START <udp_port> <mode> [path=kernel|pl] [payload=<bytes>]
  *         [channels=1|2|3] [decim=1|2|4|8]
  *         [blocks=<n>] [block_size=<bytes>] [gso=<segs>]
- *       mode: cs12 | cs8 | cs16. The UDP destination IP is the TCP peer.
+ *       mode: cs12 | cs8 | cs16, with path=pl also ad8-b32 | ad6-b32. The
+ *       UDP destination IP is the TCP peer.
  *       path: kernel (default, iqnet.ko) or pl (PL streamer; ERR if the
  *       loaded bitstream has none). payload: multiple of 24, default
- *       IQNET_DEFAULT_PAYLOAD. blocks/block_size/gso apply to path=kernel
+ *       IQNET_DEFAULT_PAYLOAD; for ad8-b32 and ad6-b32 whole groups, default
+ *       the most that IQNET_STD_PAYLOAD holds. blocks/block_size/gso apply to path=kernel
  *       only and are an ERR with path=pl. channels: bit mask of the RX
  *       channels, default 1. decim: decimation in the PL, path=pl only,
  *       default 1.
@@ -86,8 +95,9 @@
  *              drops=<n> bad=<n> fill=<n> fifo_bytes=<n>
  *              running=<0|1>\n" (one line, parse tolerantly like STATS)
  *   CAPS    -> "CAPS pl=<0|1> tx=<0|1> decim=<max> interp=<max>
- *              channels=<1|2>\n" (one line; 1 = no decimation or
- *              interpolation in the PL)
+ *              channels=<1|2> adlns=<0|1>\n" (one line; 1 = no decimation
+ *              or interpolation in the PL; adlns: the modes ad8-b32 and
+ *              ad6-b32, 0 if the key is missing)
  *   The board serves several connections, with one RX and one TX stream in
  *   total ("ERR busy..." otherwise). Closing a TCP connection stops only
  *   what was started from it.
@@ -111,6 +121,9 @@ typedef uint64_t iqnet_u64;
 #define IQNET_STD_PAYLOAD 1440      /* 60 bursts; 16 + 1440 + 8 + 20 <= 1500 */
 #define IQNET_MAX_PAYLOAD 8952      /* 373 bursts; 16 + 8952 + 8 + 20 <= 9000 */
 #define IQNET_DEFAULT_PAYLOAD 1440
+/* whole blocks of all channels: 128 (AD8) or 384 (AD6) samples, half as many with two channels */
+#define IQNET_AD8_GROUP 264
+#define IQNET_AD6_GROUP 600
 #define IQNET_DEFAULT_BLOCK_SIZE (728u * IQNET_DEFAULT_PAYLOAD) /* 1048320 */
 #define IQNET_DEFAULT_BLOCKS 16
 #define IQNET_MAX_BLOCKS 64         /* kernel limit in iio_dma_buffer_alloc_blocks */

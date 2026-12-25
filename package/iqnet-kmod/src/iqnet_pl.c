@@ -157,8 +157,12 @@
 #define IQNET_PL_CAPS_RX_DECIM		BIT(1)
 #define IQNET_PL_CAPS_TX_INTERP		BIT(2)
 #define IQNET_PL_CAPS_TWO_CH		BIT(3)
+#define IQNET_PL_CAPS_ADLNS		BIT(4)
 #define IQNET_PL_CAPS_MAX_LOG2		GENMASK(11, 8)
 #define IQNET_PL_RX_DECIM		0x074	/* log2 of the factor */
+#define IQNET_PL_RX_CODEC		0x078	/* only with CAPS_ADLNS */
+#define IQNET_PL_RX_CODEC_FMT		GENMASK(2, 0)	/* 0 or IQNET_FMT_AD* */
+#define IQNET_PL_RX_CODEC_CH		GENMASK(5, 4)	/* mask */
 #define IQNET_PL_TX_CTRL		0x100
 #define IQNET_PL_TX_STATUS		0x104
 #define IQNET_PL_TX_HOST_MAC		0x108	/* LO, HI at +4 */
@@ -167,7 +171,7 @@
 #define IQNET_PL_TX_LOCAL_IP		0x11c
 #define IQNET_PL_TX_PORTS		0x120	/* [31:16] board, [15:0] host */
 #define IQNET_PL_TX_FORMAT		0x124
-#define IQNET_PL_TX_FORMAT_FMT		GENMASK(1, 0)	/* = IQNET_FMT_* */
+#define IQNET_PL_TX_FORMAT_FMT		GENMASK(2, 0)	/* = IQNET_FMT_* */
 #define IQNET_PL_TX_FORMAT_TWO_CH	BIT(4)
 #define IQNET_PL_TX_FORMAT_CH_B		BIT(5)	/* the channel if only one */
 #define IQNET_PL_TX_INTERP		0x128	/* log2 of the factor */
@@ -338,6 +342,15 @@ static void iqnet_pl_set_decim(struct iqnet_pl_dev *pd, u32 log2)
 		writel(log2, pd->regs + IQNET_PL_RX_DECIM);
 }
 
+/* The same. @codec 0: the words of the packer, as before. */
+static void iqnet_pl_set_codec(struct iqnet_pl_dev *pd, u32 codec, u32 channels)
+{
+	if (pd->caps & IQNET_PL_CAPS_ADLNS)
+		writel(FIELD_PREP(IQNET_PL_RX_CODEC_FMT, codec) |
+		       FIELD_PREP(IQNET_PL_RX_CODEC_CH, channels),
+		       pd->regs + IQNET_PL_RX_CODEC);
+}
+
 /*
  * Latch all counters of a session (CTRL.snapshot) and wait for
  * STATUS.snapshot_done; the counter registers then stay stable until the
@@ -439,12 +452,28 @@ static int iqnet_pl_max_log2(const struct iqnet_pl_dev *pd, u32 cap)
 	return pd->caps & cap ? FIELD_GET(IQNET_PL_CAPS_MAX_LOG2, pd->caps) : 0;
 }
 
+static bool iqnet_pl_is_adlns(u32 format)
+{
+	return format == IQNET_FMT_AD8 || format == IQNET_FMT_AD6;
+}
+
 static int iqnet_pl_check_req(const struct iqnet_pl_start *req)
 {
+	u32 unit = IQNET_BURST;
+
 	if (req->flags || memchr_inv(req->reserved, 0, sizeof(req->reserved)))
 		return -EINVAL;
-	if (req->payload_len < IQNET_BURST ||
-	    req->payload_len % IQNET_BURST ||
+	if (req->codec) {
+		if (!iqnet_pl_is_adlns(req->codec) ||
+		    !req->channels || req->channels > 3)
+			return -EINVAL;
+		unit = req->codec == IQNET_FMT_AD8 ? IQNET_AD8_GROUP :
+						     IQNET_AD6_GROUP;
+	} else if (req->channels) {
+		return -EINVAL;
+	}
+	if (req->payload_len < unit ||
+	    req->payload_len % unit ||
 	    req->payload_len > IQNET_MAX_PAYLOAD)
 		return -EINVAL;
 	if (req->buffer_fd < 0 || !req->dst_port)
@@ -458,7 +487,7 @@ static int iqnet_pl_check_tx_req(const struct iqnet_pl_tx_start *req)
 {
 	if (req->flags || memchr_inv(req->reserved, 0, sizeof(req->reserved)))
 		return -EINVAL;
-	if (req->format > IQNET_FMT_CS8 || !req->channels || req->channels > 3)
+	if (req->format > IQNET_FMT_AD6 || !req->channels || req->channels > 3)
 		return -EINVAL;
 	if (req->status_period_us &&
 	    (req->status_period_us < IQNET_PL_TX_STATUS_US_MIN ||
@@ -774,7 +803,8 @@ int iqnet_pl_start(const struct iqnet_pl_start *req, struct file *owner)
 		ret = -ENODEV;
 		goto out;
 	}
-	if (decim > iqnet_pl_max_log2(pd, IQNET_PL_CAPS_RX_DECIM)) {
+	if (decim > iqnet_pl_max_log2(pd, IQNET_PL_CAPS_RX_DECIM) ||
+	    (req->codec && !(pd->caps & IQNET_PL_CAPS_ADLNS))) {
 		ret = -EOPNOTSUPP;
 		goto out;
 	}
@@ -802,11 +832,13 @@ int iqnet_pl_start(const struct iqnet_pl_start *req, struct file *owner)
 	       be16_to_cpu(a->host_port), pd->regs + IQNET_PL_PORTS);
 	writel(req->payload_len, pd->regs + IQNET_PL_PAYLOAD_LEN);
 	iqnet_pl_set_decim(pd, decim);
+	iqnet_pl_set_codec(pd, req->codec, req->channels);
 
 	ret = iqnet_pl_arm(pd, s, ndev);
 	if (ret) {
 		/* the factor also applies to the IIO path */
 		iqnet_pl_set_decim(pd, 0);
+		iqnet_pl_set_codec(pd, 0, 0);
 		iqnet_pl_release(s);
 		goto out_ndev;
 	}
@@ -814,10 +846,10 @@ int iqnet_pl_start(const struct iqnet_pl_start *req, struct file *owner)
 	s->owner = owner;
 	memset(&iqnet_pl.rx_last, 0, sizeof(iqnet_pl.rx_last));
 
-	pr_info("RX started: dst=%pI4:%u (%pM) src=%pI4:%u (%pM) dev=%s payload=%u decim=%u\n",
+	pr_info("RX started: dst=%pI4:%u (%pM) src=%pI4:%u (%pM) dev=%s payload=%u decim=%u codec=%u\n",
 		&a->host_ip, be16_to_cpu(a->host_port), a->host_mac,
 		&a->local_ip, be16_to_cpu(a->local_port), a->local_mac,
-		netdev_name(ndev), req->payload_len, 1U << decim);
+		netdev_name(ndev), req->payload_len, 1U << decim, req->codec);
 
 out_ndev:
 	put_device(&ndev->dev);
@@ -839,6 +871,7 @@ static int iqnet_pl_stop_locked(void)
 	ret = iqnet_pl_disarm(pd, s);
 	/* the factor also applies to the IIO path: leave it neutral */
 	iqnet_pl_set_decim(pd, 0);
+	iqnet_pl_set_codec(pd, 0, 0);
 
 	/* after the drain, so the last datagrams are counted */
 	if (iqnet_pl_rx_update(pd))
@@ -932,6 +965,8 @@ int iqnet_pl_tx_start(const struct iqnet_pl_tx_start *req, struct file *owner)
 	}
 	if (!(pd->caps & IQNET_PL_CAPS_TX) ||
 	    (req->channels != 1 && !(pd->caps & IQNET_PL_CAPS_TWO_CH)) ||
+	    (iqnet_pl_is_adlns(req->format) &&
+	     !(pd->caps & IQNET_PL_CAPS_ADLNS)) ||
 	    interp > iqnet_pl_max_log2(pd, IQNET_PL_CAPS_TX_INTERP)) {
 		ret = -EOPNOTSUPP;
 		goto out;
@@ -1072,6 +1107,7 @@ void iqnet_pl_read_caps(struct iqnet_pl_caps *caps)
 						       IQNET_PL_CAPS_TX_INTERP);
 		caps->channels = pd->caps & IQNET_PL_CAPS_TWO_CH ? 2 : 1;
 		caps->tx_fifo_bytes = pd->tx_fifo_bytes;
+		caps->adlns = !!(pd->caps & IQNET_PL_CAPS_ADLNS);
 	}
 	mutex_unlock(&iqnet_pl.lock);
 }
@@ -1167,6 +1203,7 @@ static void iqnet_pl_quiesce(struct iqnet_pl_dev *pd)
 		dev_warn(pd->dev, "RX was armed at probe, disarming\n");
 	writel(0, pd->regs + IQNET_PL_CTRL);
 	iqnet_pl_set_decim(pd, 0);
+	iqnet_pl_set_codec(pd, 0, 0);
 
 	if (!(pd->caps & IQNET_PL_CAPS_TX))
 		return;

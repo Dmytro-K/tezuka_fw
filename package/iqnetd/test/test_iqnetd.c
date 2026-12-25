@@ -450,13 +450,23 @@ static void test_rx_channels_decim(void)
         const char *start;
     } cases[] = {
         {"START 5 cs12 path=pl channels=3 payload=8928 decim=8", "OK 8928 0", "13",
-         "PL_START 127.0.0.1:5 payload=8928 decim=8\n"},
-        {"START 5 cs8 path=pl channels=3 decim=2", "OK 1440 0", "02", "decim=2\n"},
-        {"START 5 cs16 path=pl channels=3 payload=8952", "OK 8952 0", "0123", "decim=0\n"},
-        {"START 5 cs12 path=pl channels=2 decim=1 payload=24", "OK 24 0", "3", "decim=0\n"},
-        {"START 5 cs8 path=pl channels=2 decim=4", "OK 1440 0", "2", "decim=4\n"},
-        {"START 5 cs16 path=pl channels=2", "OK 1440 0", "23", "decim=0\n"},
-        {"START 5 cs16 path=pl channels=1", "OK 1440 0", "01", "decim=0\n"},
+         "PL_START 127.0.0.1:5 payload=8928 decim=8 codec=0 channels=0\n"},
+        {"START 5 cs8 path=pl channels=3 decim=2", "OK 1440 0", "02",
+         "decim=2 codec=0 channels=0\n"},
+        {"START 5 cs16 path=pl channels=3 payload=8952", "OK 8952 0", "0123",
+         "decim=0 codec=0 channels=0\n"},
+        {"START 5 cs12 path=pl channels=2 decim=1 payload=24", "OK 24 0", "3",
+         "decim=0 codec=0 channels=0\n"},
+        {"START 5 cs8 path=pl channels=2 decim=4", "OK 1440 0", "2",
+         "decim=4 codec=0 channels=0\n"},
+        {"START 5 cs16 path=pl channels=2", "OK 1440 0", "23", "decim=0 codec=0 channels=0\n"},
+        {"START 5 cs16 path=pl channels=1", "OK 1440 0", "01", "decim=0 codec=0 channels=0\n"},
+        {"START 5 ad8-b32 path=pl", "OK 1320 0", "01",
+         "payload=1320 decim=0 codec=3 channels=1\n"},
+        {"START 5 ad6-b32 path=pl channels=2 decim=2", "OK 1200 0", "23",
+         "payload=1200 decim=2 codec=4 channels=2\n"},
+        {"START 5 AD6-B32 path=pl channels=3 payload=8400", "OK 8400 0", "0123",
+         "payload=8400 decim=0 codec=4 channels=3\n"},
         {"START 5 cs12 channels=3 decim=1", "OK 1440 1048320", "13", "START 127.0.0.1:5 "},
     };
     int a;
@@ -493,8 +503,8 @@ static void test_bad_lines(void)
         {"START 0 cs8", "ERR bad or missing udp_port"},
         {"START 65536 cs8", "ERR bad or missing udp_port"},
         {"START -1 cs8", "ERR bad or missing udp_port"},
-        {"START 5", "ERR missing mode (cs12|cs8|cs16)"},
-        {"START 5 cs14", "ERR bad mode 'cs14' (cs12|cs8|cs16)"},
+        {"START 5", "ERR missing mode (cs12|cs8|cs16|ad8-b32|ad6-b32)"},
+        {"START 5 cs14", "ERR bad mode 'cs14' (cs12|cs8|cs16|ad8-b32|ad6-b32)"},
         {"START 5 cs8 payload", "ERR bad option 'payload'"},
         {"START 5 cs8 =", "ERR unknown option ''"},
         {"START 5 cs8 foo=1", "ERR unknown option 'foo'"},
@@ -505,6 +515,11 @@ static void test_bad_lines(void)
         {"START 5 cs12 channels=3 payload=24", "ERR bad payload (a multiple of 48, at most 1440)"},
         {"START 5 cs12 channels=3 path=pl payload=8952",
          "ERR bad payload (a multiple of 48, at most 8928)"},
+        {"START 5 ad8-b32", "ERR ad8-b32 needs path=pl"},
+        {"START 5 ad8-b32 path=pl payload=1440",
+         "ERR bad payload (a multiple of 264, at most 8712)"},
+        {"START 5 ad6-b32 path=pl payload=300",
+         "ERR bad payload (a multiple of 600, at most 8400)"},
         {"START 5 cs8 channels=0", "ERR bad channels (1|2|3)"},
         {"START 5 cs8 channels=4", "ERR bad channels (1|2|3)"},
         {"START 5 cs8 path=pl decim=3", "ERR bad decim (1|2|4|8)"},
@@ -518,7 +533,7 @@ static void test_bad_lines(void)
          "ERR block_size 36 is not a multiple of payload_len 24"},
         {"START 5 cs16 channels=3 payload=24 block_size=2424 blocks=65", "ERR bad blocks (1..64)"},
         {"TXSTART", "ERR bad or missing udp_port"},
-        {"TXSTART 5", "ERR missing mode (cs12|cs8|cs16)"},
+        {"TXSTART 5", "ERR missing mode (cs12|cs8|cs16|ad8-b32|ad6-b32)"},
         {"TXSTART 5 cs8 path=pl", "ERR unknown option 'path'"},
         {"TXSTART 5 cs8 interp=6", "ERR bad interp (1|2|4|8)"},
         {"TXSTART 5 cs8 interp=0", "ERR bad interp (1|2|4|8)"},
@@ -561,7 +576,7 @@ static void test_tx_session(void)
 
     setup("TX session", 4, "");
     a = conn();
-    EXPECT(a, "CAPS", "CAPS pl=1 tx=1 decim=8 interp=8 channels=2");
+    EXPECT(a, "CAPS", "CAPS pl=1 tx=1 decim=8 interp=8 channels=2 adlns=1");
     EXPECT(a, "TXSTOP", "OK");
     EXPECT(a, "TXSTART 5002 cs12 channels=3 interp=4 start_level=4800 status_us=500",
            "OK 30434 262144 8928");
@@ -579,6 +594,15 @@ static void test_tx_session(void)
     CHECK(log_order("TX stopped", "dev1 enable=0", "dev1 FREE", "dev1 close", NULL), "log:\n%s",
           board_log());
     EXPECT_PREFIX(a, "TXSTATS", "TXSTATS datagrams=0 ");
+    put_file("log", "");
+    EXPECT(a, "TXSTART 5002 cs16 channels=2", "OK 30434 262144 8952");
+    EXPECT(a, "TXSTOP", "OK");
+    EXPECT(a, "TXSTART 5002 ad8-b32 channels=3", "OK 30434 262144 8712");
+    CHECK(log_has("format=3 channels=3"), "log:\n%s", board_log());
+    EXPECT(a, "TXSTOP", "OK");
+    EXPECT(a, "TXSTART 5002 ad6-b32 channels=2", "OK 30434 262144 8400");
+    CHECK(log_has("format=4 channels=2"), "log:\n%s", board_log());
+    EXPECT(a, "TXSTOP", "OK");
     put_file("log", "");
     EXPECT(a, "TXSTART 5002 cs16 channels=2", "OK 30434 262144 8952");
     /* all elements also for one channel: the others would play the DDS */
@@ -641,7 +665,7 @@ static void test_concurrent(void)
     CHECK(!log_has("stopped"), "a foreign command stopped a stream:\n%s", board_log());
 
     d = conn();
-    EXPECT(d, "CAPS", "CAPS pl=1 tx=1 decim=8 interp=8 channels=2");
+    EXPECT(d, "CAPS", "CAPS pl=1 tx=1 decim=8 interp=8 channels=2 adlns=1");
     e = conn();
     CHECK(0 == strcmp(read_line(e), "ERR busy"), "fifth client");
     CHECK(0 == strcmp(read_line(e), "<closed>"), "fifth client stays");
@@ -828,6 +852,11 @@ static void test_errors(void)
            "ERR channels or interpolation not supported by the bitstream");
     EXPECT(a, "START 7000 cs16 path=pl decim=8",
            "ERR no decimation by 8 in the loaded bitstream or iqnet module");
+    put_file("ctl", "no_adlns 1\n");
+    EXPECT(a, "START 7000 ad6-b32 path=pl",
+           "ERR no ad6-b32 in the loaded bitstream or iqnet module");
+    EXPECT(a, "TXSTART 7000 ad8-b32", "ERR the loaded bitstream has no ad8-b32");
+    EXPECT(a, "CAPS", "CAPS pl=1 tx=1 decim=8 interp=8 channels=2 adlns=0");
     put_file("ctl", "start_errno 5\n"); /* EIO */
     EXPECT(a, "TXSTART 7000 cs16", "ERR PL streamer did not arm");
     put_file("ctl", "enable_errno 16\n"); /* EBUSY */
@@ -840,15 +869,15 @@ static void test_errors(void)
     put_file("ctl", "no_tx 1\n");
     EXPECT(a, "TXSTART 7000 cs16", "ERR the loaded bitstream has no TX from the network");
     EXPECT(a, "TXSTATS", "ERR the loaded bitstream has no TX from the network");
-    EXPECT(a, "CAPS", "CAPS pl=1 tx=0 decim=1 interp=1 channels=1");
+    EXPECT(a, "CAPS", "CAPS pl=1 tx=0 decim=1 interp=1 channels=1 adlns=0");
     put_file("ctl", "no_caps 1\n");
     EXPECT(a, "TXSTART 7000 cs16",
            "ERR IQNET_IOC_PL_CAPS: Inappropriate ioctl for device (iqnet module too old?)");
-    EXPECT(a, "CAPS", "CAPS pl=1 tx=0 decim=1 interp=1 channels=2");
+    EXPECT(a, "CAPS", "CAPS pl=1 tx=0 decim=1 interp=1 channels=2 adlns=0");
     put_file("ctl", "no_module 1\n");
     EXPECT(a, "TXSTART 7000 cs16",
            "ERR cannot open /dev/iqnet: No such file or directory (iqnet module not loaded?)");
-    EXPECT(a, "CAPS", "CAPS pl=0 tx=0 decim=1 interp=1 channels=2");
+    EXPECT(a, "CAPS", "CAPS pl=0 tx=0 decim=1 interp=1 channels=2 adlns=0");
     put_file("ctl", "");
     CHECK(fds_n == daemon_fds_n(), "%u files open, %u at the start", daemon_fds_n(), fds_n);
     EXPECT(a, "TXSTART 7000 cs16", "OK 30434 262144 8952");
@@ -863,7 +892,7 @@ static void test_1r1t(void)
 
     setup("AD9361 in 1R1T", 2, "");
     a = conn();
-    EXPECT(a, "CAPS", "CAPS pl=1 tx=1 decim=8 interp=8 channels=1");
+    EXPECT(a, "CAPS", "CAPS pl=1 tx=1 decim=8 interp=8 channels=1 adlns=1");
     EXPECT(a, "START 5 cs8 channels=2", "ERR no second RX channel (AD9361 in 1R1T mode?)");
     EXPECT(a, "TXSTART 5 cs8 channels=3", "ERR no such TX channel (AD9361 in 1R1T mode?)");
     EXPECT(a, "TXSTART 5 cs8", "OK 30434 262144 8952");

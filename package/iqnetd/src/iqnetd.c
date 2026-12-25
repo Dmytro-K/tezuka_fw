@@ -125,7 +125,7 @@ struct mode_desc
 {
     const char *name;
     unsigned int rx_elements; /* scan elements of channel 1: bit 0 = I, bit 1 = Q */
-    unsigned int tx_format;   /* IQNET_FMT_* */
+    unsigned int format;      /* IQNET_FMT_* */
 };
 
 /* the RX packer in the PL takes its format from which elements are enabled */
@@ -133,7 +133,32 @@ static const struct mode_desc modes[] = {
     {"cs12", 0x2, IQNET_FMT_CS12},
     {"cs8", 0x1, IQNET_FMT_CS8},
     {"cs16", 0x3, IQNET_FMT_CS16},
+    /* compressed in the PL, from the samples of CS16 */
+    {"ad8-b32", 0x3, IQNET_FMT_AD8},
+    {"ad6-b32", 0x3, IQNET_FMT_AD6},
 };
+#define MODE_NAMES "cs12|cs8|cs16|ad8-b32|ad6-b32"
+
+static int mode_adlns(const struct mode_desc *mode)
+{
+    return mode->format == IQNET_FMT_AD8 || mode->format == IQNET_FMT_AD6;
+}
+
+/* a datagram holds whole CS12 bursts, those of two channels interleaved, or whole ADLNS groups */
+static unsigned int payload_unit(const struct mode_desc *mode, unsigned int channels)
+{
+    switch (mode->format)
+    {
+        case IQNET_FMT_AD8:
+            return IQNET_AD8_GROUP;
+        case IQNET_FMT_AD6:
+            return IQNET_AD6_GROUP;
+        case IQNET_FMT_CS12:
+            return channels == 3 ? 2 * IQNET_BURST : IQNET_BURST;
+        default:
+            return IQNET_BURST;
+    }
+}
 
 struct start_req
 {
@@ -878,12 +903,19 @@ static int stream_pl_start(struct stream *s, char *err, size_t errlen)
     st.payload_len = (uint16_t)rq->payload;
     /* 0 = none: a module without this field wants it to be zero */
     st.decim = rq->decim > 1 ? rq->decim : 0;
+    if (mode_adlns(rq->mode))
+    {
+        st.codec = rq->mode->format;
+        st.channels = rq->channels;
+    }
     /* st.flags and st.reserved[] stay zero (memset) */
     e = pl_start_ioctl(s->iqnet_fd, IQNET_IOC_PL_START, &st);
     if (e == 0)
         return 0;
     if (e == EBUSY)
         iqnet_busy_err(s, err, errlen);
+    else if (st.codec && (e == EOPNOTSUPP || e == EINVAL))
+        snprintf(err, errlen, "no %s in the loaded bitstream or iqnet module", rq->mode->name);
     else if (e == EOPNOTSUPP || (e == EINVAL && st.decim))
         snprintf(err, errlen, "no decimation by %u in the loaded bitstream or iqnet module",
                  rq->decim);
@@ -1108,6 +1140,11 @@ static int tx_start(struct tx_stream *t, const struct tx_start_req *rq, struct i
                  caps.channels, caps.max_interp);
         goto fail;
     }
+    if (mode_adlns(rq->mode) && !caps.adlns)
+    {
+        snprintf(err, errlen, "the loaded bitstream has no %s", rq->mode->name);
+        goto fail;
+    }
     if (rq->start_level > caps.tx_fifo_bytes)
     {
         snprintf(err, errlen, "bad start_level (0..%u)", caps.tx_fifo_bytes);
@@ -1142,7 +1179,7 @@ static int tx_start(struct tx_stream *t, const struct tx_start_req *rq, struct i
     st.host_addr = host.s_addr;
     st.host_port = htons((uint16_t)rq->udp_port);
     st.local_port = htons(IQNET_PL_TX_PORT);
-    st.format = rq->mode->tx_format;
+    st.format = rq->mode->format;
     st.channels = rq->channels;
     st.interp = rq->interp;
     st.start_level = rq->start_level;
@@ -1206,8 +1243,9 @@ static void caps_line(const struct server *srv, char *buf, size_t len)
         channels = 1;
     if (caps.tx && (iio_buf_locate(&dev, IIO_TX_NAME) != 0 || scan_elements_n(&dev, "out") < 4))
         channels = 1;
-    snprintf(buf, len, "CAPS pl=%u tx=%u decim=%u interp=%u channels=%u", caps.present ? 1u : 0u,
-             caps.tx ? 1u : 0u, caps.max_decim, caps.max_interp, channels);
+    snprintf(buf, len, "CAPS pl=%u tx=%u decim=%u interp=%u channels=%u adlns=%u",
+             caps.present ? 1u : 0u, caps.tx ? 1u : 0u, caps.max_decim, caps.max_interp, channels,
+             caps.adlns ? 1u : 0u);
 }
 
 /* ------------------------------------------------------------- protocol */
@@ -1296,7 +1334,7 @@ static int parse_port_mode(char *args, char **save, unsigned int *port,
     tok = strtok_r(NULL, " \t", save);
     if (!tok)
     {
-        snprintf(err, errlen, "missing mode (cs12|cs8|cs16)");
+        snprintf(err, errlen, "missing mode (" MODE_NAMES ")");
         return -1;
     }
     *mode = NULL;
@@ -1305,7 +1343,7 @@ static int parse_port_mode(char *args, char **save, unsigned int *port,
             *mode = &modes[i];
     if (!*mode)
     {
-        snprintf(err, errlen, "bad mode '%s' (cs12|cs8|cs16)", tok);
+        snprintf(err, errlen, "bad mode '%s' (" MODE_NAMES ")", tok);
         return -1;
     }
     return 0;
@@ -1349,7 +1387,7 @@ static int parse_start(char *args, struct start_req *rq, char *err, size_t errle
     rq->path = IQNET_PATH_KERNEL;
     rq->channels = 1;
     rq->decim = 1;
-    rq->payload = IQNET_DEFAULT_PAYLOAD;
+    rq->payload = 0;
     rq->blocks = IQNET_DEFAULT_BLOCKS;
     rq->block_size = IQNET_DEFAULT_BLOCK_SIZE;
     rq->gso = 0;
@@ -1436,10 +1474,14 @@ static int parse_start(char *args, struct start_req *rq, char *err, size_t errle
     if (ret < 0)
         return -1;
 
-    /* a datagram holds whole CS12 bursts, and those of two channels are interleaved */
-    multiple = IQNET_BURST;
-    if (rq->channels == 3 && rq->mode->tx_format == IQNET_FMT_CS12)
-        multiple = 2 * IQNET_BURST;
+    if (mode_adlns(rq->mode) && rq->path != IQNET_PATH_PL)
+    {
+        snprintf(err, errlen, "%s needs path=pl", rq->mode->name);
+        return -1;
+    }
+    multiple = payload_unit(rq->mode, rq->channels);
+    if (rq->payload == 0)
+        rq->payload = IQNET_DEFAULT_PAYLOAD / multiple * multiple;
     payload_max = rq->path == IQNET_PATH_PL ? IQNET_MAX_PAYLOAD : IQNET_STD_PAYLOAD;
     if (rq->payload < multiple || rq->payload > payload_max || rq->payload % multiple)
     {
@@ -1707,7 +1749,7 @@ static void cmd_tx_start(struct server *srv, struct client *c, char *args)
 {
     struct tx_start_req rq;
     char err[ERR_LEN];
-    unsigned int max_payload = IQNET_MAX_PAYLOAD;
+    unsigned int unit;
 
     if (!stream_free(srv, c, srv->tx.owner, "TXSTOP"))
         return;
@@ -1718,9 +1760,8 @@ static void cmd_tx_start(struct server *srv, struct client *c, char *args)
         return;
     }
     srv->tx.owner = c;
-    if (rq.channels == 3 && rq.mode->tx_format == IQNET_FMT_CS12)
-        max_payload = IQNET_MAX_PAYLOAD_CS12_2CH;
-    reply(c, "OK %u %u %u", IQNET_PL_TX_PORT, srv->tx.fifo_bytes, max_payload);
+    unit = payload_unit(rq.mode, rq.channels);
+    reply(c, "OK %u %u %u", IQNET_PL_TX_PORT, srv->tx.fifo_bytes, IQNET_MAX_PAYLOAD / unit * unit);
 }
 
 static void cmd_tx_stop(struct server *srv, struct client *c)
@@ -2027,7 +2068,8 @@ int main(int argc, char **argv)
                     return 1;
                 }
                 break;
-            case 'F': {
+            case 'F':
+            {
                 char *end;
                 unsigned long v;
 

@@ -17,6 +17,7 @@
  *   no_module 1      /dev/iqnet does not exist
  *   no_tx 1          bitstream without TX, decimation and the second channel
  *   no_caps 1        iqnet.ko without IQNET_IOC_PL_CAPS
+ *   no_adlns 1       a bitstream without the codecs
  *   iio_busy 1       open of /dev/iio:deviceN fails with EBUSY
  *   eagain N         the next N PL START ioctls fail with EAGAIN
  *   start_errno E    PL START ioctls fail with E
@@ -563,6 +564,18 @@ static int valid_factor(uint32_t f)
     return 8 >= f && 0 == (f & (f - 1));
 }
 
+static int valid_codec(const struct iqnet_pl_start *s)
+{
+    const unsigned int unit = IQNET_FMT_AD8 == s->codec ? IQNET_AD8_GROUP : IQNET_AD6_GROUP;
+
+    if (0 == s->codec)
+    {
+        return 0 == s->channels;
+    }
+    return (IQNET_FMT_AD8 == s->codec || IQNET_FMT_AD6 == s->codec) && 1 <= s->channels &&
+           3 >= s->channels && 0 == s->payload_len % unit;
+}
+
 static void rx_stop(void)
 {
     event("RX stopped");
@@ -595,7 +608,8 @@ static int iqnet_ioctl(int fd, unsigned long req, void *arg)
 
     switch (req)
     {
-        case IQNET_IOC_START: {
+        case IQNET_IOC_START:
+        {
             const struct iqnet_start *s = arg;
 
             if (0 <= rx_owner)
@@ -614,12 +628,15 @@ static int iqnet_ioctl(int fd, unsigned long req, void *arg)
             rx_path = IQNET_PATH_KERNEL;
             return 0;
         }
-        case IQNET_IOC_PL_START: {
+        case IQNET_IOC_PL_START:
+        {
             const struct iqnet_pl_start *s = arg;
 
             e = injected_error();
             e = e ? e : 0 <= rx_owner ? EBUSY : 0;
             e = e ? e : (s->flags || s->reserved[0] || !valid_factor(s->decim)) ? EINVAL : 0;
+            e = e ? e : !valid_codec(s) ? EINVAL : 0;
+            e = e ? e : s->codec && ctl("no_adlns", 0) ? EOPNOTSUPP : 0;
             /* armed first, the PL would send samples in the previous format */
             e = e ? e : claim(s->buffer_fd, RX_DEV, 1);
             if (e)
@@ -627,8 +644,8 @@ static int iqnet_ioctl(int fd, unsigned long req, void *arg)
                 return fail(e);
             }
             inet_ntop(AF_INET, &s->dst_addr, ip, sizeof(ip));
-            event("PL_START %s:%u payload=%u decim=%u", ip, ntohs(s->dst_port), s->payload_len,
-                  s->decim);
+            event("PL_START %s:%u payload=%u decim=%u codec=%u channels=%u", ip,
+                  ntohs(s->dst_port), s->payload_len, s->decim, s->codec, s->channels);
             rx_owner = fd;
             rx_path = IQNET_PATH_PL;
             return 0;
@@ -642,7 +659,8 @@ static int iqnet_ioctl(int fd, unsigned long req, void *arg)
         case IQNET_IOC_STATS:
             fill_stats(arg);
             return 0;
-        case IQNET_IOC_STATS2: {
+        case IQNET_IOC_STATS2:
+        {
             struct iqnet_stats2 *s = arg;
 
             memset(s, 0, sizeof(*s));
@@ -652,7 +670,8 @@ static int iqnet_ioctl(int fd, unsigned long req, void *arg)
             s->linux_frames = 44;
             return 0;
         }
-        case IQNET_IOC_PL_TX_START: {
+        case IQNET_IOC_PL_TX_START:
+        {
             const struct iqnet_pl_tx_start *s = arg;
 
             e = injected_error();
@@ -678,7 +697,8 @@ static int iqnet_ioctl(int fd, unsigned long req, void *arg)
                 tx_stop();
             }
             return 0;
-        case IQNET_IOC_PL_TX_STATS: {
+        case IQNET_IOC_PL_TX_STATS:
+        {
             struct iqnet_pl_tx_stats *s = arg;
 
             if (ctl("no_tx", 0))
@@ -691,7 +711,8 @@ static int iqnet_ioctl(int fd, unsigned long req, void *arg)
             s->fifo_bytes = FIFO_BYTES;
             return 0;
         }
-        case IQNET_IOC_PL_CAPS: {
+        case IQNET_IOC_PL_CAPS:
+        {
             const int tx_ok = !ctl("no_tx", 0);
 
             if (ctl("no_caps", 0))
@@ -700,12 +721,13 @@ static int iqnet_ioctl(int fd, unsigned long req, void *arg)
             }
             *(struct iqnet_pl_caps *)arg = (struct iqnet_pl_caps){
                 .present = 1,
-                .version = tx_ok ? 0x10001 : 0x10000,
+                .version = tx_ok ? 0x10002 : 0x10000,
                 .tx = (unsigned int)tx_ok,
                 .max_decim = tx_ok ? 8 : 1,
                 .max_interp = tx_ok ? 8 : 1,
                 .channels = tx_ok ? 2 : 1,
                 .tx_fifo_bytes = tx_ok ? FIFO_BYTES : 0,
+                .adlns = tx_ok && !ctl("no_adlns", 0),
             };
             return 0;
         }
@@ -808,8 +830,8 @@ static int rx_mask_allowed(void)
     {
         int fd;
 
-        snprintf(path, sizeof(path), "%s/sys/bus/iio/devices/iio:device1/scan_elements/in_voltage%u_en",
-                 root(), i);
+        snprintf(path, sizeof(path),
+                 "%s/sys/bus/iio/devices/iio:device1/scan_elements/in_voltage%u_en", root(), i);
         fd = real_open(path, O_RDONLY | O_CLOEXEC);
         if (0 <= fd)
         {

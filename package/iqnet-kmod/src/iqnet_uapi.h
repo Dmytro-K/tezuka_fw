@@ -77,11 +77,14 @@ struct iqnet_stats {
  * input idle. The decimation applies until the stream stops; it then
  * returns to 1 for the IIO path.
  *
+ * With @codec the streamer compresses the samples itself. The scan elements
+ * then have to be those of CS16 and @channels names the channels.
+ *
  * Errors: ENODEV no streamer in the bitstream, EOPNOTSUPP the streamer has
- * no decimation (or not this much), EAGAIN next-hop MAC not
+ * no decimation (or not this much) or no codec, EAGAIN next-hop MAC not
  * resolved yet (neighbour probe started, retry), ENETUNREACH no route or
  * route not via the PL-attached netdev, ENETDOWN link down or not
- * 1000/full, EINVAL bad payload_len/reserved, EBUSY a stream is active,
+ * 1000/full, EINVAL bad payload_len/codec/channels/reserved, EBUSY a stream is active,
  * EIO the streamer did not arm within 10 ms (ADC or GMII clock not
  * running).
  */
@@ -89,16 +92,21 @@ struct iqnet_pl_start {
 	__s32 buffer_fd;   /* fd of the opened /dev/iio:deviceN */
 	__u32 dst_addr;    /* IPv4 destination, network byte order */
 	__u16 dst_port;    /* UDP destination port, network byte order */
-	__u16 payload_len; /* multiple of 24, 24..IQNET_MAX_PAYLOAD */
+	/* multiple of 24, 24..IQNET_MAX_PAYLOAD; with codec of IQNET_AD8_GROUP / _AD6_GROUP */
+	__u16 payload_len;
 	__u32 flags;       /* must be zero */
 	__u32 decim;       /* decimation in the PL: 0 or 1 = none, 2, 4, 8 */
-	__u32 reserved[3]; /* must be zero */
+	__u32 codec;       /* 0 = none, IQNET_FMT_AD8 or IQNET_FMT_AD6 */
+	__u32 channels;    /* with codec: bit mask 1, 2 or 3; else zero */
+	__u32 reserved[1]; /* must be zero */
 };
 
-/* Sample formats of the TX direction. */
+/* Sample formats of the TX direction, the last two also codecs of RX. */
 #define IQNET_FMT_CS16 0
 #define IQNET_FMT_CS12 1
 #define IQNET_FMT_CS8  2
+#define IQNET_FMT_AD8  3   /* ADLNS8-B32 */
+#define IQNET_FMT_AD6  4   /* ADLNS6-B32 */
 
 /*
  * IQNET_IOC_PL_TX_START: feed the DAC from UDP datagrams received by the PL.
@@ -121,7 +129,7 @@ struct iqnet_pl_start {
  * the channels it has no data for.
  *
  * Errors: as for IQNET_IOC_PL_START; EOPNOTSUPP the streamer has no TX, no
- * second channel or not this much interpolation, EBUSY a TX stream is
+ * second channel, no codec or not this much interpolation, EBUSY a TX stream is
  * active, EINVAL bad format/channels/interp, start_level above the FIFO
  * size or a status period outside IQNET_PL_TX_STATUS_US_MIN..MAX.
  */
@@ -172,7 +180,7 @@ struct iqnet_pl_caps {
 	__u32 max_interp;    /* largest TX interpolation, 1 = none */
 	__u32 channels;      /* 2 if it handles two channels, else 1 */
 	__u32 tx_fifo_bytes; /* 0 without TX */
-	__u32 reserved;      /* zero */
+	__u32 adlns;         /* 1 if it has IQNET_FMT_AD8 and IQNET_FMT_AD6, both directions */
 };
 
 #define IQNET_PATH_NONE   0
